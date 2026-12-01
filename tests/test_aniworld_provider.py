@@ -580,3 +580,47 @@ def test_explicit_sub_download_keeps_audio_contract(monkeypatch):
     job = {}
     monkeypatch.setattr(content_language_policy, "_ORIGINAL_ENSURE_QUEUE_JOB", lambda *_args, **_kwargs: job)
     assert content_language_policy._ensure_queue_job(slug, movie)["content_language"] == "ja"
+
+def test_aniworld_v2_home_and_catalog_use_current_routes():
+    scraper = AniWorldScraper(session=_Session({
+        "https://aniworld.to": _Response(b"""
+            <section aria-labelledby="v2-new-title">
+              <a class="v2-poster" href="/anime/new-show">
+                <img data-src="/media/new.jpg">
+                <span class="v2-poster__title" title="New Show">New Show</span>
+              </a>
+            </section>
+            <div id="v2-rank-now">
+              <a class="v2-poster" href="/anime/ranked">
+                <span class="v2-poster__title" title="Ranked">1. Ranked</span>
+              </a>
+            </div>
+            <a class="le2__row" href="/anime/new-show/staffel-2/episode-3">
+              <span class="le2__name-text">New Show</span>
+              <span class="lang-chip--sub"><svg><use href="#icon-flag-english"/></svg></span>
+            </a>
+        """),
+        "https://aniworld.to/animes": _Response(b"""
+            <ul class="series-list"><li class="series-item" data-search="new show alternative name">
+              <a href="/anime/new-show">New Show</a>
+            </li></ul>
+        """),
+    }))
+    assert scraper.browse("latest")["results"][0]["id"] == "new-show"
+    assert scraper.browse("trending")["results"][0]["title"] == "Ranked"
+    assert scraper.browse("updates")["results"][0]["latest_tracks"] == ["eng"]
+    assert scraper.browse("catalog")["total"] == 1
+    assert scraper.browse("search", query="alternative name")["results"][0]["id"] == "new-show"
+
+
+def test_current_episode_table_distinguishes_dub_and_subtitle_languages():
+    soup = BeautifulSoup("""
+        <table class="episode-table"><tr class="episode-row"
+               onclick="window.location='/anime/new-show/staffel-1/episode-2'">
+            <td><strong class="episode-title-ger">Folge zwei</strong></td>
+            <td><span class="lang-chip--dub"><svg><use href="#icon-flag-german"/></svg></span>
+                <span class="lang-chip--sub"><svg><use href="#icon-flag-english"/></svg></span></td>
+        </tr></table>
+    """, "lxml")
+    episode, = AniWorldScraper._episodes_from_soup(soup, 1)
+    assert (episode.number, episode.title, episode.tracks) == (2, "Folge zwei", ("dub", "eng"))
