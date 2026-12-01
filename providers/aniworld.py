@@ -138,6 +138,15 @@ class AniWorldScraper:
         response.raise_for_status()
         return BeautifulSoup(response.content, "lxml")
 
+    def _detail_soup(self, url: str) -> BeautifulSoup:
+        try:
+            return self._soup(url)
+        except requests.RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            if status is not None and not 500 <= status <= 599:
+                raise
+            return self._soup(url)
+
     def browse(
         self,
         mode: str = "latest",
@@ -264,7 +273,7 @@ class AniWorldScraper:
             raise ValueError("AniWorld-Suche enthält keine verwertbare Antwort.")
         for item in results:
             link = str(item.get("link") or "")
-            match = re.fullmatch(r"/anime/stream/([a-z0-9-]+)", link)
+            match = re.fullmatch(r"/anime/(?:stream/)?([a-z0-9-]+)", link)
             if not match or match.group(1) in seen:
                 continue
             slug = match.group(1)
@@ -352,7 +361,7 @@ class AniWorldScraper:
                 title=anime.title,
                 base_slug=f"{SOURCE_PREFIX}{anime.id}",
                 sample_slug=f"{SOURCE_PREFIX}{anime.id}",
-                sample_url=f"{BASE_URL}/anime/stream/{anime.id}",
+                sample_url=f"{BASE_URL}/anime/{anime.id}",
                 year=anime.year,
                 cover_url=anime.cover_url,
             )
@@ -373,13 +382,13 @@ class AniWorldScraper:
                 season=episode.season,
                 episode=episode.number,
                 slug=aniworld_episode_slug(anime.id, tracks[0] if tracks else "dub", episode.season, episode.number),
-                url=f"{BASE_URL}/anime/stream/{anime.id}/staffel-{episode.season}/episode-{episode.number}",
+                url=f"{BASE_URL}/anime/{anime.id}/staffel-{episode.season}/episode-{episode.number}",
                 release_name=episode.title,
                 content_languages=tuple(provider_track_language("aniworld", track) for track in tracks),
             ))
         series = FilmpalastSeries(
             title=anime.title, base_slug=f"{SOURCE_PREFIX}{anime.id}",
-            url=f"{BASE_URL}/anime/stream/{anime.id}",
+            url=f"{BASE_URL}/anime/{anime.id}",
             cover_url=anime.cover_url, description=anime.description,
             genres=anime.genres, seasons=seasons, year=anime.year,
         )
@@ -403,7 +412,7 @@ class AniWorldScraper:
                     return cached_cover
 
         response = requests.get(
-            f"{BASE_URL}/anime/stream/{anime_id}",
+            f"{BASE_URL}/anime/{anime_id}",
             headers=dict(self.session.headers),
             timeout=20,
         )
@@ -538,8 +547,8 @@ class AniWorldScraper:
             if cached and not force and time.time() - cached[0] < 300:
                 return cached[1]
 
-        base_url = f"{BASE_URL}/anime/stream/{anime_id}"
-        soup = self._soup(base_url)
+        base_url = f"{BASE_URL}/anime/{anime_id}"
+        soup = self._detail_soup(base_url)
         title_node = soup.select_one("h1[itemprop=name]") or soup.find("h1")
         if not title_node:
             raise LookupError("AniWorld-Anime nicht gefunden.")
@@ -589,11 +598,11 @@ class AniWorldScraper:
         episodes: list[AniWorldEpisode] = []
         for season in season_numbers:
             season_soup = (
-                soup if season == 1 else self._soup(f"{base_url}/staffel-{season}")
+                soup if season == 1 else self._detail_soup(f"{base_url}/staffel-{season}")
             )
             episodes.extend(self._episodes_from_soup(season_soup, season))
         if has_movies:
-            movie_soup = self._soup(f"{base_url}/filme")
+            movie_soup = self._detail_soup(f"{base_url}/filme")
             episodes.extend(self._episodes_from_soup(movie_soup, 0))
         translations = {
             track: sum(track in episode.tracks for episode in episodes)
@@ -746,9 +755,9 @@ class AniWorldScraper:
             raise ValueError(f"Ungültige AniWorld-Sprachspur: {slug}")
         anime = self.get_anime(anime_id)
         url = (
-            f"{BASE_URL}/anime/stream/{anime_id}/filme/film-{episode}"
+            f"{BASE_URL}/anime/{anime_id}/filme/film-{episode}"
             if season == 0
-            else f"{BASE_URL}/anime/stream/{anime_id}/staffel-{season}/episode-{episode}"
+            else f"{BASE_URL}/anime/{anime_id}/staffel-{season}/episode-{episode}"
         )
         soup = self._soup(url)
         language_id = TRACK_LANGUAGE_IDS[track]

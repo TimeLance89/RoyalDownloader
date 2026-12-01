@@ -1974,4 +1974,4 @@ async def api_aniworld_detail(
         raise HTTPException(404, str(exc)) from exc
     except Exception as exc:
         log(f"AniWorld-Details fehlgeschlagen: {exc}", "warn")
-        raise HTTPException(502, f"AniWorld-Details sind nicht verfügbar: {exc}") from exc
+        raise HTTPException(502, "AniWorld konnte die Folgen gerade nicht laden. Bitte erneut versuchen.") from exc

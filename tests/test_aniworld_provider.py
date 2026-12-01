@@ -149,7 +149,7 @@ def test_aniworld_is_registered_as_german_anime_provider():
     assert "aniworld" in provider_keys("anime")
     assert provider_for_source("aniworld:test-anime|dub-s01e002") == "aniworld"
     assert (
-        provider_for_source("https://aniworld.to/anime/stream/test-anime") == "aniworld"
+        provider_for_source("https://aniworld.to/anime/test-anime") == "aniworld"
     )
 
 
@@ -193,7 +193,7 @@ def test_german_aniworld_settings_remain_visible_without_english():
 
 
 def test_detail_and_episode_hosters_preserve_track_and_season():
-    base = "https://aniworld.to/anime/stream/test-anime"
+    base = "https://aniworld.to/anime/test-anime"
     episode_url = f"{base}/staffel-1/episode-2"
     episode_html = b"""
     <li data-lang-key="1" data-link-target="/redirect/123"><h4>VOE</h4></li>
@@ -241,7 +241,7 @@ def test_episode_page_filters_the_selected_language_track():
 def test_english_aniworld_episode_is_marked_english(monkeypatch):
     from application_services import movie_catalog
 
-    base = "https://aniworld.to/anime/stream/test-anime"
+    base = "https://aniworld.to/anime/test-anime"
     episode_url = f"{base}/staffel-1/episode-2"
     scraper = AniWorldScraper(
         session=_Session({
@@ -376,7 +376,7 @@ def test_visible_catalog_posters_come_directly_from_aniworld(monkeypatch):
     assert posters == {
         "test-anime": "https://aniworld.to/public/img/cover/test-cover.png"
     }
-    assert calls[0][0] == "https://aniworld.to/anime/stream/test-anime"
+    assert calls[0][0] == "https://aniworld.to/anime/test-anime"
 
 
 def test_compact_aniworld_modes_stop_after_22_titles(monkeypatch):
@@ -430,7 +430,7 @@ def test_detail_exposes_complete_title_metadata():
     """
     scraper = AniWorldScraper(
         session=_Session(
-            {"https://aniworld.to/anime/stream/test-anime": _Response(rich_html)}
+            {"https://aniworld.to/anime/test-anime": _Response(rich_html)}
         )
     )
 
@@ -453,7 +453,7 @@ def test_detail_exposes_complete_title_metadata():
 
 
 def test_companion_movies_are_included_as_season_zero_and_resolve():
-    base = "https://aniworld.to/anime/stream/test-anime"
+    base = "https://aniworld.to/anime/test-anime"
     detail_html = _detail_html().replace(
         b"<table",
         b'<a href="/anime/stream/test-anime/filme">Filme</a><table',
@@ -624,3 +624,21 @@ def test_current_episode_table_distinguishes_dub_and_subtitle_languages():
     """, "lxml")
     episode, = AniWorldScraper._episodes_from_soup(soup, 1)
     assert (episode.number, episode.title, episode.tracks) == (2, "Folge zwei", ("dub", "eng"))
+
+
+def test_detail_retries_cloudflare_error_on_current_url(monkeypatch):
+    from providers.aniworld import requests
+
+    scraper = AniWorldScraper(session=_Session({}))
+    called = []
+
+    def fetch(url):
+        called.append(url)
+        if len(called) == 1:
+            raise requests.RequestException(response=_Response(status_code=520))
+        return BeautifulSoup(_detail_html(), "lxml")
+
+    monkeypatch.setattr(scraper, "_soup", fetch)
+    anime = scraper.get_anime("test-anime")
+    assert anime.episodes
+    assert called == ["https://aniworld.to/anime/test-anime"] * 2
