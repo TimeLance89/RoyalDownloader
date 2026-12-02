@@ -383,7 +383,14 @@ class HuhuScraper:
 
     @staticmethod
     def _tmdb_id(value: str) -> str:
-        raw = str(value or "")
+        raw = str(value or "").strip()
+        if raw.startswith(("https://", "http://")):
+            parsed = urlparse(raw)
+            if parsed.hostname not in {"huhu.to", "www.huhu.to"}:
+                return ""
+            route = re.fullmatch(r"/item/tmdb/(?:series|movie)/([1-9][0-9]*)/?", parsed.fragment)
+            if route:
+                return route.group(1)
         for prefix in (SOURCE_PREFIX, MOVIE_SOURCE_PREFIX):
             if raw.startswith(prefix):
                 raw = raw[len(prefix):]

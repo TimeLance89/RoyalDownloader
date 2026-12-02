@@ -69,6 +69,21 @@ def test_huhu_search_and_series_use_tmdb_id_and_exact_episode_numbers():
     assert calls[1][1]["json"]["ids"] == {"tmdb_id": "123"}
 
 
+def test_huhu_series_detail_url_uses_id_without_catalog_search():
+    scraper, calls = scraper_with(Response({
+        "type": "series",
+        "name": "Trinity",
+        "episodes": [{"season": 1, "episode": 1}],
+    }))
+    series = scraper.get_series("https://huhu.to/#/item/tmdb/series/294607")
+    assert series.base_slug == "huhu:294607:trinity"
+    assert series.all_episodes[0].slug == "huhu:294607:trinity-s01e01"
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/mediaurl-item.json")
+    assert calls[0][1]["json"]["ids"] == {"tmdb_id": "294607"}
+    assert scraper.get_series("https://example.invalid/#/item/tmdb/series/294607") is None
+
+
 def test_huhu_movie_search_and_source_use_exact_tmdb_id():
     catalog = Response({"items": [{
         "type": "movie",
