@@ -133,7 +133,10 @@ function renderQueue(payload) {
       route.className = "queue-item-route";
       route.translate = false;
       const language = String(item.content_language || "").toUpperCase();
-      route.textContent = [language, item.provider, item.hoster || item.hoster_label].filter(Boolean).join(" · ");
+      const sourcePending = queueStatus(item) === "waiting_provider" || queueStatus(item) === "preparing";
+      route.textContent = (sourcePending && !item.hoster
+        ? [language, "Quelle offen"]
+        : [language, item.provider, item.hoster || item.hoster_label]).filter(Boolean).join(" · ");
       const metrics = document.createElement("span");
       metrics.className = "queue-item-metrics";
       metrics.textContent = queueJobMetrics(item);

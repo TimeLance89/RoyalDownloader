@@ -8,6 +8,7 @@ from application_services.runtime import (
 )
 
 from application_services.jellyfin_local_index import uses_index
+from providers.catalog import provider_supports_languages, selected_episode_language
 
 globals().update(import_backend_namespace())
 
@@ -267,11 +268,16 @@ def _episode_candidates(movie, slug, episode, known, refresh, cancelled, gate_se
     ))
     known = [movie, *known]
     title = strip_episode_suffix(movie.title) or movie.title
+    required_language = _queue_requested_language(slug)
     aliases = None
     seen = set()
     for provider in providers:
         if (cancelled and cancelled()) or not _queue_slug_claimed(slug):
             return
+        if (required_language and provider in PROVIDER_CATALOG
+                and not provider_supports_languages(provider, (required_language,))
+                and selected_episode_language(provider, slug) != required_language):
+            continue
         if provider == "serienstream" and (fallback_only or not state.provider_health.routing_allowed(provider)):
             gate_seen[0] = gate_seen[0] or original_provider == provider
             continue

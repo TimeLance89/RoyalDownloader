@@ -792,7 +792,7 @@ def _retry_one_waiting_episode(provider_state: str, preferred: Optional[dict] = 
 
 
 def _provider_retry_worker() -> None:
-    next_fallback_retry = time.monotonic() + appconfig.SERIES_FALLBACK_RETRY_SECONDS
+    next_fallback_retry = time.monotonic()
     try:
         while True:
             try:
@@ -974,15 +974,15 @@ def _episode_fallback_aliases(movie_slug: str, title: str) -> tuple[str, ...]:
     values: List[str] = []
     parsed = parse_episode_slug(movie_slug)
     base_slug = parsed[0] if parsed else movie_slug
+    tmdb_id = tmdb_embed_series_id(base_slug)
     slug_title = _series_search_title(base_slug)
-    if slug_title:
+    if slug_title and not tmdb_id:
         values.append(slug_title)
 
-    tmdb_id = ""
     with state.watchlist_lock:
         entry = watchlist_lookup(base_slug)
         if entry:
-            tmdb_id = str(entry.get("tmdb_id") or "")
+            tmdb_id = str(entry.get("tmdb_id") or "") or tmdb_id
             values.append(str(entry.get("title") or ""))
             values.extend(str(value or "") for value in entry.get("aliases") or [])
     try:

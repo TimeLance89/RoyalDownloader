@@ -637,11 +637,8 @@ def restore_persisted_queue():
                     if parse_episode_slug(slug)
                     else load_movie_for_slug(slug)
                 )
-                if movie is None or not movie.hosters:
-                    if parse_episode_slug(slug):
-                        movie = _episode_placeholder(slug)
-                    else:
-                        continue
+                if movie is None or (not parse_episode_slug(slug) and not movie.hosters):
+                    continue
                 already, reason = _content_already_available(movie, slug)
                 if already and _is_jellyfin_safety_block(reason):
                     continue

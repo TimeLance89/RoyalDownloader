@@ -14,6 +14,7 @@ from application_services.runtime import (
 )
 from features.monster_series_extension import parse_monster_virtual_episode
 from features.subscription_languages import subscription_content_languages
+from providers.tmdb_embeds import tmdb_embed_series_id
 
 globals().update(import_backend_namespace())
 
@@ -691,6 +692,12 @@ def _episode_placeholder(slug: str, series_title: str = "") -> FilmpalastMovie:
     if not parsed:
         raise ValueError(f"Kein Episoden-Slug: {slug}")
     base_slug, season, episode = parsed
+    slug_title = _series_search_title(base_slug)
+    if not series_title:
+        logical = _queue_job_for_slug(slug) or {}
+        saved = strip_episode_suffix(str(logical.get("title") or ""))
+        if _norm_title(saved) != _norm_title(slug_title):
+            series_title = saved
     monster_virtual = parse_monster_virtual_episode(slug)
     if not series_title and monster_virtual is not None:
         series_title = monster_virtual[0].fallback_title
@@ -704,7 +711,12 @@ def _episode_placeholder(slug: str, series_title: str = "") -> FilmpalastMovie:
         if cached:
             series_title = cached.title
     if not series_title:
-        series_title = _series_search_title(base_slug).title() or "Unbekannte Serie"
+        tmdb_id = tmdb_embed_series_id(base_slug)
+        if tmdb_id:
+            metadata = get_tmdb_series("", tmdb_id) or {}
+            series_title = str(metadata.get("title") or metadata.get("original_title") or "")
+    if not series_title:
+        series_title = slug_title.title() or "Unbekannte Serie"
     return FilmpalastMovie(
         title=f"{series_title} S{season:02d}E{episode:02d}",
         url=slug,

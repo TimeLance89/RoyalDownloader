@@ -1296,6 +1296,45 @@ def test_huhu_tmdb_lookup_requires_exact_series_identity(title, year, expected):
 
     assert huhu_series_tmdb_id(title, year, lookup, str.casefold) == expected
 
+
+def test_restored_vidrift_episode_keeps_title_for_filmpalast_fallback(monkeypatch, tmp_path):
+    slug = "vidrift:243360-s1e4"
+    title = "Ludwig - Mörderische Rätsel"
+    job = new_job(slug, title=f"{title} S01E04")
+    job.update(status="waiting_provider", content_language="de")
+    server.state.queue_jobs[job["job_id"]] = job
+    server.state.queue_job_by_slug[slug] = job["job_id"]
+    server.state.picked.add(slug)
+    monkeypatch.setattr(server, "_content_already_available", lambda *_: (False, ""))
+    monkeypatch.setattr(server.state, "save_path", str(tmp_path))
+    order = ["huhu", "filmpalast", "vidrift"]
+    monkeypatch.setattr(server, "provider_order", lambda _kind: order)
+    monkeypatch.setattr(server, "provider_priority", lambda kind: order if kind == "series" else [])
+    requests = []
+
+    def find(title, season, episode, **kwargs):
+        source, = set(server.PROVIDER_CATALOG) - kwargs["excluded_providers"]
+        requests.append((source, title, season, episode, kwargs["aliases"]))
+        return [episode_movie(source, slug)] if source == "filmpalast" else []
+
+    monkeypatch.setattr(server, "find_episode_fallbacks", find)
+
+    def metadata(query, tmdb_id):
+        assert (query, tmdb_id) == (title, "243360")
+        return {"title": title, "original_title": "Ludwig"}
+
+    monkeypatch.setattr(server, "get_tmdb_series", metadata)
+    from application_services.download_queue import _episode_candidates
+    from api.api_queue_router import restore_persisted_queue
+
+    restore_persisted_queue()
+    movie = server.state.provider_waiting_jobs[slug]["movie"]
+    assert movie.title == f"{title} S01E04"
+    candidates = _episode_candidates(movie, slug, (slug.rsplit("-", 1)[0], 1, 4), [], False, None, [False])
+    assert next(candidates).provider == "filmpalast"
+    assert requests == [(provider, title, 1, 4, ("Ludwig",)) for provider in order[:2]]
+
+
 def test_gate_retries_alternatives_before_the_serienstream_probe(monkeypatch, tmp_path):
     slug = "serienstream:ritus-s01e06"
     server.state.picked.add(slug)
