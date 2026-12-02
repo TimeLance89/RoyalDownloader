@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import asyncio
 
 import pytest
+from curl_cffi.requests.exceptions import HTTPError
 
 import core.config as config
 import server
@@ -82,6 +83,30 @@ def test_huhu_series_detail_url_uses_id_without_catalog_search():
     assert calls[0][0].endswith("/mediaurl-item.json")
     assert calls[0][1]["json"]["ids"] == {"tmdb_id": "294607"}
     assert scraper.get_series("https://example.invalid/#/item/tmdb/series/294607") is None
+
+
+def test_huhu_catalog_error_recovers_exact_series_via_public_tmdb():
+    class CatalogError(Response):
+        def raise_for_status(self):
+            raise HTTPError("HTTP 500", 0, self)
+
+    scraper, calls = scraper_with(
+        CatalogError({}, status=500),
+        Response({"type": "series", "name": "Trinity", "releaseDate": "2026-12-01",
+                  "images": {"poster": "https://image.invalid/trinity.jpg"},
+                  "ids": {"tmdb_id": 294607}, "episodes": [{"season": 1, "episode": 1}]}),
+        Response({"type": "series", "name": "Other title", "ids": {"tmdb_id": 26533},
+                  "episodes": [{"season": 1, "episode": 1}]}),
+    )
+    scraper.session.get = lambda *_args, **_kwargs: Response({}, text="""
+        <a href="/tv/294607-trinity"></a><a href="/tv/294607-trinity">Trinity</a>
+        <a href="/tv/26533-trinity">Trinity</a><a href="/tv/12-trinity-blood">Trinity Blood</a>
+    """)
+    results = scraper.search_series("trinity")
+    assert [(r.title, r.tmdb_id, r.year, r.cover_url) for r in results] == [
+        ("Trinity  [Huhu]", "294607", "2026", "https://image.invalid/trinity.jpg"),
+    ]
+    assert [call[1]["json"]["ids"]["tmdb_id"] for call in calls[1:]] == ["294607", "26533"]
 
 
 def test_huhu_movie_search_and_source_use_exact_tmdb_id():

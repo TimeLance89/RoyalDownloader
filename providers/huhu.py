@@ -11,8 +11,12 @@ from __future__ import annotations
 from providers.sentinel_runtime import monitor_adapter
 
 import re
+import time
 from typing import Callable, Dict, List, Optional
 from urllib.parse import urlparse
+
+from bs4 import BeautifulSoup
+from curl_cffi.requests.exceptions import HTTPError
 
 from core import egress_curl as cr
 from providers.models import (
@@ -88,13 +92,49 @@ class HuhuScraper:
         if not query:
             return []
         self._log(f"Huhu Serien-Suche: {query}")
-        data = self._catalog("series", query)
+        try:
+            data = self._catalog("series", query)
+        except HTTPError as exc:
+            if not 500 <= getattr(exc.response, "status_code", 0) < 600:
+                raise
+            return self._search_exact_series_via_tmdb(query)
         results = [
             self._series_result(item)
             for item in data.get("items", [])
             if isinstance(item, dict) and item.get("type") == "series"
         ]
         return [result for result in results if result is not None]
+
+    def _search_exact_series_via_tmdb(self, query: str) -> List[FilmpalastSeriesResult]:
+        deadline = time.monotonic() + 9
+        response = self.session.get(
+            "https://www.themoviedb.org/search/tv", params={"query": query}, timeout=4,
+        )
+        response.raise_for_status()
+        exact = query.casefold()
+        ids = {}
+        for link in BeautifulSoup(response.text, "html.parser").select("a[href^='/tv/']"):
+            path = re.fullmatch(r"/tv/([1-9][0-9]*)(?:-[^/?#]+)?", str(link.get("href") or ""))
+            if path and " ".join(link.stripped_strings).casefold() == exact:
+                ids[path.group(1)] = None
+        results = []
+        for tmdb_id in list(ids)[:3]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                item = self._series_item(tmdb_id, timeout=min(remaining, 3.0))
+            except HTTPError:
+                continue
+            if not isinstance(item, dict) or item.get("type") != "series" or not item.get("episodes"):
+                continue
+            names = (item.get("name"), item.get("originalName"))
+            if exact not in {" ".join(str(name or "").split()).casefold() for name in names}:
+                continue
+            if result := self._series_result(item):
+                if result.tmdb_id == tmdb_id:
+                    results.append(result)
+        return results
 
     def list_series(self, page: int = 1) -> List[FilmpalastSeriesResult]:
         if page != 1:
@@ -108,15 +148,18 @@ class HuhuScraper:
             if result is not None
         ]
 
+    def _series_item(self, tmdb_id: str, *, timeout: float = 25):
+        return self._post("item", {
+            "type": "series",
+            "ids": {"tmdb_id": tmdb_id},
+            "name": "",
+        }, timeout=timeout)
+
     def get_series(self, url_or_slug: str) -> Optional[FilmpalastSeries]:
         tmdb_id = self._tmdb_id(url_or_slug)
         if not tmdb_id:
             return None
-        data = self._post("item", {
-            "type": "series",
-            "ids": {"tmdb_id": tmdb_id},
-            "name": "",
-        })
+        data = self._series_item(tmdb_id)
         if not isinstance(data, dict) or data.get("type") != "series":
             return None
         name = str(data.get("name") or data.get("originalName") or tmdb_id).strip()
@@ -155,6 +198,7 @@ class HuhuScraper:
             url=f"{BASE_URL}/item?type=series&id={tmdb_id}",
             cover_url=str(images.get("poster") or ""),
             description=str(data.get("description") or ""),
+            year=str(data.get("releaseDate") or "")[:4],
             genres=[str(value) for value in data.get("genres") or [] if value],
             seasons=seasons,
         )
@@ -314,11 +358,11 @@ class HuhuScraper:
             )
         return tuple(sorted(languages))
 
-    def _post(self, endpoint: str, payload: dict):
+    def _post(self, endpoint: str, payload: dict, *, timeout: float = 25):
         response = self.session.post(
             f"{BASE_URL}/mediaurl-{endpoint}.json",
             json={"language": "de", "region": "DE", **payload},
-            timeout=25,
+            timeout=timeout,
             headers={
                 "Accept": "application/json, text/plain, */*",
                 "Content-Type": "application/json; charset=utf-8",
@@ -361,6 +405,7 @@ class HuhuScraper:
             sample_url=f"{BASE_URL}/item?type=series&id={tmdb_id}",
             year=year_match.group(0) if year_match else "",
             cover_url=str(images.get("poster") or ""),
+            tmdb_id=tmdb_id,
         )
 
     def _movie_result(self, item: dict) -> Optional[FilmpalastSearchResult]:
