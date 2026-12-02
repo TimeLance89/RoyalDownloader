@@ -902,7 +902,8 @@ def _defer_provider_episode(
             next_retry_at = now + SOURCE_RETRY_BASE_SECONDS
             error = "Quellenprüfung unterbrochen"
         else:
-            next_retry_at = max(now, float(state.provider_health.next_probe_at("serienstream") or 0))
+            next_probe_at = float(state.provider_health.next_probe_at("serienstream") or 0)
+            next_retry_at = min(max(now, next_probe_at), now + appconfig.SERIES_FALLBACK_RETRY_SECONDS)
             error = "Provider vorübergehend pausiert"
         retry = {
             "source_retry_count": source_retry_count,

@@ -16,6 +16,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+from core import config as appconfig
 from core.queue_jobs import SOURCE_RETRY_BUDGET_SECONDS, SOURCE_RETRY_MIN_ATTEMPTS, source_retry_started_at
 from features.watchlist_policy import normalize_episode_history, serialize_episode_history
 
@@ -663,6 +664,11 @@ def restore_persisted_queue():
                         deadline = source_retry_started_at(logical, now) + SOURCE_RETRY_BUDGET_SECONDS
                         if next_retry_at > max(now, deadline):
                             next_retry_at = max(now, deadline)
+                            _update_queue_job(slug, persist=False, next_retry_at=next_retry_at)
+                    if wait_reason == "provider_gate":
+                        alternative_due = time.time() + appconfig.SERIES_FALLBACK_RETRY_SECONDS
+                        if next_retry_at > alternative_due:
+                            next_retry_at = alternative_due
                             _update_queue_job(slug, persist=False, next_retry_at=next_retry_at)
                     # Upgrade legacy DE/EN source retries: validate actual tracks
                     # promptly once instead of inheriting a hours-long backoff.

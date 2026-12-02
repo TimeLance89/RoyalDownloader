@@ -1203,7 +1203,7 @@ def test_source_retries_yield_to_foreground_and_take_one_due_job(monkeypatch, tm
 
 @pytest.mark.parametrize("wait_reason,next_retry_at", [
     ("source_unavailable", 100_000.0),
-    ("provider_gate", 150_000.0),
+    ("provider_gate", 100_090.0),
 ])
 def test_restore_starts_source_retries_while_another_job_is_unresolved(
     monkeypatch, tmp_path, wait_reason, next_retry_at,
@@ -1236,6 +1236,7 @@ def test_restore_starts_source_retries_while_another_job_is_unresolved(
         server.state.picked.discard(blocked_slug)
 
     from api import api_queue_router
+    monkeypatch.setattr(server.appconfig, "SERIES_FALLBACK_RETRY_SECONDS", 90)
     monkeypatch.setattr(api_queue_router, "log", lambda *details: logs.append(details))
     monkeypatch.setattr(api_queue_router, "time", SimpleNamespace(sleep=next_pass, time=lambda: 100_000.0))
     api_queue_router.restore_persisted_queue()
@@ -1286,3 +1287,25 @@ def test_huhu_tmdb_lookup_requires_exact_series_identity(title, year, expected):
         return {"title": "Ritus", "year": "2026", "tmdb_id": 341774}
 
     assert huhu_series_tmdb_id(title, year, lookup, str.casefold) == expected
+
+def test_gate_retries_alternatives_before_the_serienstream_probe(monkeypatch, tmp_path):
+    slug = "serienstream:ritus-s01e06"
+    server.state.picked.add(slug)
+    server.state.counted_queue_slugs.add(slug)
+    now = [1000.0]
+    server.state.provider_health = ProviderHealth(
+        tmp_path / "long-cooldown.json", initial_cooldown=900, maximum_cooldown=900, clock=lambda: now[0],
+    )
+    server.state.provider_health.mark_blocked("serienstream", "captcha_gate")
+    monkeypatch.setattr(server.time, "time", lambda: now[0])
+    monkeypatch.setattr(server.appconfig, "SERIES_FALLBACK_RETRY_SECONDS", 90)
+    attempts = []
+    monkeypatch.setattr(server, "run_download_queue", lambda *args, **kwargs: attempts.append(kwargs) or {slug})
+
+    assert server._defer_provider_episode(episode_movie("serienstream", slug), slug, tmp_path)
+    assert server.state.provider_waiting_jobs[slug]["next_retry_at"] == 1090
+    assert server.state.provider_health.next_probe_at("serienstream") == 1900
+    assert not server._retry_one_waiting_fallback()
+    now[0] = 1090
+    assert server._retry_one_waiting_fallback()
+    assert attempts[0]["fallback_only"] is True
