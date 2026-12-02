@@ -31,6 +31,14 @@ _VIDSRC_WASM_FUEL = 5_000_000
 _VIDSRC_TV_RETRY_DELAY = 0.5
 
 
+def tmdb_embed_series_id(base_slug: str) -> str:
+    """Read the TMDB series ID from an embed provider's typed base slug."""
+    match = _SOURCE.fullmatch(str(base_slug or ""))
+    if not match or match.group("s") is not None:
+        return ""
+    tmdb_id = match.group("id")
+    return tmdb_id if tmdb_id.isascii() and tmdb_id.lstrip("0") else ""
+
 
 def _decode_vidsrc_wasm(wasm_bytes: bytes, encoded_sources: str) -> list[str]:
     """Run VidSrc's tiny decryptor with strict CPU and memory budgets."""

@@ -119,14 +119,8 @@ export function createHomeLanes(root, {
     return homeExploreCandidatePool().slice(0, 24);
   }
 
-  // Hydrate the personal reservoir but do not exclude poster-only favorites.
   function homePersonalArtworkCandidates() {
-    return homePersonalizedEntries().slice(0, 24);
-  }
-
-  function homePersonalWallpaperEntries() {
-    return homePersonalArtworkCandidates()
-      .filter((entry) => Boolean(homeEntryMedia(entry).backdrop_url));
+    return uniqueHomeEntries(homePersonalizedEntries()).slice(0, 24);
   }
 
   function homeGemEntries() {
@@ -163,6 +157,7 @@ export function createHomeLanes(root, {
   }
 
   function activePersonalDiscoveries() {
+    if (getData().personalDiscoveryDisabled) return [];
     // A TMDB idea is genuinely new only when its logical title/ID isn't
     // already part of the existing Home/provider catalog.
     const known = new Set(homeAllEntries().flatMap((entry) => homeContentKeys(entry)));
@@ -175,11 +170,22 @@ export function createHomeLanes(root, {
     const top = homeTopEntries();
     const heroKeys = new Set(homeHeroCandidates().map(homeEntryKey));
     const seen = new Set([...heroKeys, ...homeTopEntries("today").map(homeEntryKey)]);
+    const discoveries = activePersonalDiscoveries();
+    const localMatches = homePersonalArtworkCandidates();
+    const candidates = uniqueHomeEntries([...localMatches, ...discoveries]).map((entry) => ({
+      entry, media: homeEntryMedia(entry),
+    }));
+    const landscapes = candidates.filter(({ media }) => media.backdrop_url).map(({ entry }) => entry);
+    const personalSpotlight = landscapes.length >= HOME_SPOTLIGHT_SLOTS;
+    const illustrated = personalSpotlight ? landscapes : candidates
+      .filter(({ media }) => media.backdrop_url || media.cover_url).map(({ entry }) => entry);
+    const personal = illustrated.length >= HOME_SPOTLIGHT_SLOTS
+      ? takeDistinctHomeLane(illustrated, seen, HOME_SPOTLIGHT_SLOTS, HOME_SPOTLIGHT_SLOTS)
+      : [];
     return {
-      personal: takeDistinctHomeLane(
-        homePersonalWallpaperEntries(), seen, HOME_SPOTLIGHT_SLOTS, HOME_SPOTLIGHT_SLOTS,
-      ),
-      discovered: takeDistinctHomeLane(activePersonalDiscoveries(), seen, 24, 0),
+      personal,
+      personalSpotlight,
+      discovered: takeDistinctHomeLane(discoveries, seen, 24, 0),
       explore: takeDistinctHomeLane(homeExploreEntries(), seen, 16),
       series: takeDistinctHomeLane(rotatingOrder(homePopularSeriesEntries(), "series"), seen, 16),
       top,
@@ -227,5 +233,5 @@ export function createHomeLanes(root, {
     ]);
   }
 
-  return { homeAllEntries, homeNewEntries, homePopularSeriesEntries, favoriteDiscoveryGenre, homeGenreEntries, homeExploreEntries, homeExploreArtworkCandidates, homePersonalArtworkCandidates, homePersonalWallpaperEntries, homeGemEntries, takeDistinctHomeLane, homeDiscoveryLanes, homeRatedEntries, homeLibraryEntries, homeArtworkEntriesInLayout: () => withHomeRender(homeArtworkEntriesInLayout) };
+  return { homeAllEntries, homeNewEntries, homePopularSeriesEntries, favoriteDiscoveryGenre, homeGenreEntries, homeExploreEntries, homeExploreArtworkCandidates, homePersonalArtworkCandidates, homeGemEntries, takeDistinctHomeLane, homeDiscoveryLanes, homeRatedEntries, homeLibraryEntries, homeArtworkEntriesInLayout: () => withHomeRender(homeArtworkEntriesInLayout) };
 }

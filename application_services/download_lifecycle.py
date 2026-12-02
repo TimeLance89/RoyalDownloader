@@ -23,6 +23,7 @@ from features.episode_source_probe import episode_source_fingerprints, episode_s
 from features.subscription_languages import subscription_content_languages
 from media.downloader import DownloadJob
 from providers.aniworld import aniworld_episode_slug
+from providers.tmdb_embeds import tmdb_embed_series_id
 from application_services.media_scans import request_media_scan, media_scan_manager
 
 globals().update(import_backend_namespace())
@@ -1137,6 +1138,7 @@ def find_episode_fallbacks(
         watch_entry = watchlist_lookup(source_base_slug)
         if watch_entry and not tmdb_id:
             tmdb_id = str(watch_entry.get("tmdb_id") or "").strip()
+    huhu_id = tmdb_id or (tmdb_embed_series_id(source_base_slug) if parsed_source else "")
     if content_languages is None:
         required = _queue_requested_language(source_slug) if source_slug else ""
         content_languages = [required] if required else subscription_content_languages(
@@ -1151,7 +1153,7 @@ def find_episode_fallbacks(
     for provider in fallback_providers:
         if provider == source_provider or provider in skipped_providers:
             continue
-        lookup_id = tmdb_id
+        lookup_id = huhu_id if provider == "huhu" else tmdb_id
         if provider == "huhu" and not lookup_id:
             reference = state.series_cache.get(source_base_slug)
             lookup_id = huhu_series_tmdb_id(title, getattr(reference, "year", ""), get_tmdb_series, _norm_title)

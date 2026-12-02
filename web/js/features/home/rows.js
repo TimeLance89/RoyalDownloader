@@ -6,6 +6,7 @@ export function createHomeRows(root, { isLoading, onRendered = () => {}, reconci
   if (!track) return;
   const spotlight = layout === "spotlight" && entries.length >= HOME_SPOTLIGHT_SLOTS;
   track.classList.toggle("is-spotlight-track", spotlight);
+  track.classList.toggle("is-personal-compact", layout === "compact" && entries.length > 0);
   if (!entries.length) {
     if (!showEmpty) {
       reconcileHomeRail(track, [], { loop: false });
@@ -48,7 +49,7 @@ export function createHomeRows(root, { isLoading, onRendered = () => {}, reconci
           if (entry.item?.daily_top) enhanceChart?.(card, entry, rank);
         },
       };
-  }), { loop: layout !== "spotlight" && !ranked });
+  }), { loop: layout === "rail" && !ranked });
   onRendered(trackId, visibleEntries, { ranked, layout: spotlight ? "spotlight" : "rail", wallpaperOnly });
 }
 }

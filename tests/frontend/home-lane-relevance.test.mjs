@@ -2,15 +2,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHomeLanes } from "../../web/js/features/home/lanes.js";
 
-function fixture(profile, items, preferred = [], hero = []) {
+function fixture(profile, items, preferred = [], hero = [], personalDiscoveries = []) {
   const asEntry = item => ({ kind: "movie", item });
   const key = entry => `${entry.kind}:${entry.item.slug}`;
   const getData = () => ({
     newMovies: items, topMovies: [], cinemaMovies: [], discoveryMovies: [],
-    trendingSeries: [], newSeries: [], discoverySeries: [], personalDiscoveries: [],
+    trendingSeries: [], newSeries: [], discoverySeries: [], personalDiscoveries: personalDiscoveries.map(asEntry),
   });
   return createHomeLanes({ querySelector: () => null }, {
-    allowedHomeEntries: entries => entries,
+    allowedHomeEntries: entries => entries.filter(entry => !profile.blocked_items?.includes(key(entry))),
     uniqueHomeEntries: entries => [...new Map(entries.map(entry => [key(entry), entry])).values()],
     homeMovieEntry: asEntry, homeSeriesEntry: item => ({ kind: "series", item }),
     interleaveHomeEntries: (a, b) => [...a, ...b], loadDiscoveryProfile: () => profile,
@@ -63,4 +63,26 @@ test("Personal fills its seven slots with distinct ranked wallpapers after other
   const lanes = fixture({ genres: {}, recent: [] }, preferred, preferred, preferred.slice(1, 7));
   assert.deepEqual(lanes.homeDiscoveryLanes().personal.map(({ item }) => item.slug),
     ["7", "1", "2", "3", "4", "5", "6"]);
+});
+
+test("Three landscapes are supplemented by ranked posters and personal TMDB matches", () => {
+  const local = Array.from({ length: 5 }, (_, i) => ({
+    slug: `local-${i}`, backdrop_url: i < 3 ? "/wallpaper.jpg" : "", cover_url: "/poster.jpg",
+  }));
+  const discoveries = [local[0], ...["blocked", "first", "second", "third"].map(slug => ({
+    slug, cover_url: "/tmdb-poster.jpg",
+  }))];
+  const lanes = fixture({ genres: {}, blocked_items: ["movie:blocked"] }, local, local, [], discoveries)
+    .homeDiscoveryLanes();
+  assert.equal(lanes.personalSpotlight, false);
+  assert.deepEqual(lanes.personal.map(({ item }) => item.slug), [...local.map(({ slug }) => slug), "first", "second"]);
+  assert.deepEqual(lanes.discovered.map(({ item }) => item.slug), ["third"]);
+});
+
+test("An incomplete personal lineup does not take titles from Discovery", () => {
+  const local = [{ slug: "local", backdrop_url: "/wallpaper.jpg" }];
+  const discoveries = [{ slug: "discovery", cover_url: "/poster.jpg" }];
+  const lanes = fixture({ genres: {} }, local, local, [], discoveries).homeDiscoveryLanes();
+  assert.deepEqual(lanes.personal, []);
+  assert.deepEqual(lanes.discovered.map(({ item }) => item.slug), ["discovery"]);
 });

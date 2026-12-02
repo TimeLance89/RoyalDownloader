@@ -1243,22 +1243,30 @@ def test_restore_starts_source_retries_while_another_job_is_unresolved(
     assert server.state.provider_waiting_jobs[waiting_slug]["next_retry_at"] == next_retry_at
 
 
-def test_queue_resolves_first_configured_huhu_by_tmdb_even_during_serienstream_pause(monkeypatch, tmp_path):
-    slug = "serienstream:ritus-s01e06"
-    huhu_slug = "huhu:341774:ritus-s01e06"
-    huhu = episode_movie("huhu", huhu_slug, title="Ritus S01E06")
-    series = FilmpalastSeries("Ritus", "huhu:341774:tmdb", "https://huhu.to/item",
+@pytest.mark.parametrize("provider,slug,title,tmdb_id", [
+    ("serienstream", "serienstream:ritus-s01e06", "Ritus", 341774),
+    ("vidrift", "vidrift:243360-s1e6", "Ludwig - Mörderische Rätsel", 243360),
+])
+def test_queue_resolves_first_configured_huhu_by_tmdb_even_during_serienstream_pause(
+    monkeypatch, tmp_path, provider, slug, title, tmdb_id,
+):
+    huhu_slug = f"huhu:{tmdb_id}:series-s01e06"
+    huhu = episode_movie("huhu", huhu_slug, title=f"{title} S01E06")
+    series = FilmpalastSeries(title, f"huhu:{tmdb_id}:tmdb", "https://huhu.to/item",
                              seasons={1: [SeriesEpisode(1, 6, huhu_slug, huhu.url)]})
     calls = []
     server.state.picked.add(slug)
     server.state.provider_health.mark_blocked("serienstream", "captcha_gate")
     server.state.fallback_provider_errors["huhu"] = (server.time.time() + 60, "Title search HTTP 500")
-    monkeypatch.setattr(server, "get_tmdb_series", lambda *_args, **_kwargs: {
-        "title": "Ritus", "tmdb_id": 341774, "year": "2026",
-    })
+    def lookup(*_args, **_kwargs):
+        assert provider == "serienstream", "an embed slug already carries an exact TMDB identity"
+        return {"title": title, "tmdb_id": tmdb_id, "year": "2026"}
+
+    monkeypatch.setattr(server, "get_tmdb_series", lookup)
     monkeypatch.setattr(server, "_episode_fallback_aliases", lambda *_args: ())
-    monkeypatch.setattr(server, "provider_order", lambda _kind: ["huhu", "moflix", "serienstream"])
-    monkeypatch.setattr(server, "provider_priority", lambda kind: ["moflix", "huhu"] if kind == "series" else [])
+    order = ["huhu", "moflix", "vidrift", "serienstream"]
+    monkeypatch.setattr(server, "provider_order", lambda _kind: order)
+    monkeypatch.setattr(server, "provider_priority", lambda kind: order if kind == "series" else [])
     monkeypatch.setattr(server, "_search_series_for_provider", lambda *_: pytest.fail("unnecessary title search"))
 
     def load_series(provider, value):
@@ -1270,9 +1278,9 @@ def test_queue_resolves_first_configured_huhu_by_tmdb_even_during_serienstream_p
     monkeypatch.setattr(server, "_extract_from_movie", lambda candidate, *_args, **_kwargs:
                         SimpleNamespace(stream_info=("stream", "hls"), gated=False) if candidate is huhu else pytest.fail(candidate))
     monkeypatch.setattr(server, "_enqueue_hoster_attempt", lambda **kwargs: kwargs["movie"] is huhu)
-    jobs = [(episode_movie("serienstream", slug, title="Ritus S01E06", hosters=False), slug)]
+    jobs = [(episode_movie(provider, slug, title=f"{title} S01E06", hosters=False), slug)]
     assert server.run_download_queue(jobs, tmp_path, start_queue=False) == {slug}
-    assert calls == [("huhu", "huhu:341774:tmdb")]
+    assert calls == [("huhu", f"huhu:{tmdb_id}:tmdb")]
 
 
 @pytest.mark.parametrize("title,year,expected", [
