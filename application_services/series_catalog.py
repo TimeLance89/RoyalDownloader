@@ -199,10 +199,9 @@ def _mix_series_provider_results(
             identity = _series_result_identity(result, provider, years_by_title)
             grouped.setdefault(identity, []).append((provider, result))
 
-    seen = claimed_identities if claimed_identities is not None else set()
     per_provider: Dict[str, List[_SeriesCatalogEntry]] = {provider: [] for provider in priority}
     for identity, matches in grouped.items():
-        if _claim_series_identity(identity, seen):
+        if claimed_identities is not None and _claim_series_identity(identity, claimed_identities):
             continue
         display_provider = matches[0][0]
         primary_provider, primary_result = min(matches, key=lambda match: source_rank[match[0]])
@@ -610,6 +609,8 @@ def series_search_catalog(query: str) -> dict:
     wanted = _norm_title(query)
     entries.sort(key=lambda entry: (
         _norm_title(entry.result.title) != wanted,
+        not entry.result.year,
+        -int(entry.result.year) if _norm_title(entry.result.title) == wanted and entry.result.year.isdecimal() else 0,
         wanted not in _norm_title(entry.result.title),
         abs(len(_norm_title(entry.result.title)) - len(wanted)),
         strip_source_suffix(entry.result.title).casefold(),
