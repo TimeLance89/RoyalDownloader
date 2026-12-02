@@ -44,6 +44,27 @@ const { fixture } = require("./performance-fixture.cjs");
           }
         }
         await f.page.screenshot({ path: resolve(output, `${engine}-${width}.png`) });
+        if (width === 3840) {
+          const sparse = await f.page.evaluate(() => {
+            const data = fixtureApp.home.homeData.get();
+            data.newMovies.splice(0, data.newMovies.length, {
+              slug: "single-wallpaper", title: "Single Wallpaper", genres: ["Drama"], rating: 8,
+              backdrop_url: "/fixture-art.svg", hosters: [],
+            });
+            fixtureApp.home.actions.renderHome({ force: true });
+            const track = document.querySelector("#home-movies-track");
+            return {
+              count: track.querySelectorAll(".home-card").length,
+              grid: track.classList.contains("is-spotlight-track"),
+              lead: track.querySelector(".is-spotlight-lead") !== null,
+              height: track.getBoundingClientRect().height,
+            };
+          });
+          assert.equal(sparse.count, 1, "the only eligible recommendation remains visible exactly once");
+          assert.equal(sparse.grid, false);
+          assert.equal(sparse.lead, false);
+          assert.ok(sparse.height < geometry[0].height, "a single card uses regular rail height");
+        }
         assert.deepEqual(f.errors, []);
         console.log(JSON.stringify({ engine, width, cards: geometry.length, unclipped: true }));
       } finally { await f.close(); }

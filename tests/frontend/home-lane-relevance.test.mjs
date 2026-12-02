@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHomeLanes } from "../../web/js/features/home/lanes.js";
 
-function fixture(profile, items, preferred = []) {
+function fixture(profile, items, preferred = [], hero = []) {
   const asEntry = item => ({ kind: "movie", item });
   const key = entry => `${entry.kind}:${entry.item.slug}`;
   const getData = () => ({
@@ -17,7 +17,7 @@ function fixture(profile, items, preferred = []) {
     stableDailyOrder: entries => entries, homeEntryMedia: entry => entry.item, homeEntryKey: key,
     homeContentKeys: entry => [key(entry)], homeTopEntries: () => [],
     stableDiscoveryHash: () => 0, localDateKey: () => "2026-10-19",
-    homeHeroCandidates: () => [], homePersonalizedEntries: () => preferred.map(asEntry),
+    homeHeroCandidates: () => hero.map(asEntry), homePersonalizedEntries: () => preferred.map(asEntry),
     currentHomeLayout: () => ({ rail_order: [], hidden_rails: [] }),
     mediaJellyfinStatus: () => "", getJellyfinStatus: () => "", getData,
     discoveryV2ExposurePenalty: () => 0,
@@ -54,4 +54,13 @@ test("Genre and hidden-gem rails also suppress rejected genres", () => {
   const lanes = fixture(profile, items);
   assert.ok(!lanes.homeGenreEntries().some(entry => entry.item.slug === "horror"));
   assert.ok(!lanes.homeGemEntries().some(entry => entry.item.slug === "horror"));
+});
+
+test("Personal fills its seven slots with distinct ranked wallpapers after other rails claim them", () => {
+  const preferred = Array.from({ length: 8 }, (_, index) => ({
+    slug: String(index), backdrop_url: index ? "/backdrop.jpg" : "",
+  }));
+  const lanes = fixture({ genres: {}, recent: [] }, preferred, preferred, preferred.slice(1, 7));
+  assert.deepEqual(lanes.homeDiscoveryLanes().personal.map(({ item }) => item.slug),
+    ["7", "1", "2", "3", "4", "5", "6"]);
 });

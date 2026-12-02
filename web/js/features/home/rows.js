@@ -1,8 +1,11 @@
+import { HOME_SPOTLIGHT_SLOTS } from "./layout-model.js";
+
 export function createHomeRows(root, { isLoading, onRendered = () => {}, reconcileHomeRail, homeRailCardSignature, createHomeCard, syncHomeCardContent, enhanceChart }) {
   return function renderHomeRail(trackId, entries, { ranked = false, layout = "rail", wallpaperOnly = false, showEmpty = true } = {}) {
   const track = root.querySelector(`#${CSS.escape(trackId)}`);
   if (!track) return;
-  track.classList.toggle("is-spotlight-track", layout === "spotlight");
+  const spotlight = layout === "spotlight" && entries.length >= HOME_SPOTLIGHT_SLOTS;
+  track.classList.toggle("is-spotlight-track", spotlight);
   if (!entries.length) {
     if (!showEmpty) {
       reconcileHomeRail(track, [], { loop: false });
@@ -32,10 +35,10 @@ export function createHomeRows(root, { isLoading, onRendered = () => {}, reconci
     })), { loop: false });
     return;
   }
-  const visibleEntries = layout === "spotlight" ? entries.slice(0, 7) : entries;
+  const visibleEntries = spotlight ? entries.slice(0, HOME_SPOTLIGHT_SLOTS) : entries;
   reconcileHomeRail(track, visibleEntries.map((entry, index) => {
       const eagerCount = ranked ? 5 : 3;
-      const variant = layout === "spotlight" && index === 0 ? "spotlight-lead" : "";
+      const variant = spotlight && index === 0 ? "spotlight-lead" : "";
       const rank = ranked ? index + 1 : 0;
       return {
         signature: homeRailCardSignature(entry, rank, variant, wallpaperOnly),
@@ -46,6 +49,6 @@ export function createHomeRows(root, { isLoading, onRendered = () => {}, reconci
         },
       };
   }), { loop: layout !== "spotlight" && !ranked });
-  onRendered(trackId, visibleEntries, { ranked, layout, wallpaperOnly });
+  onRendered(trackId, visibleEntries, { ranked, layout: spotlight ? "spotlight" : "rail", wallpaperOnly });
 }
 }

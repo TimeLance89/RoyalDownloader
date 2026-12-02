@@ -1,3 +1,4 @@
+import { HOME_SPOTLIGHT_SLOTS } from "./layout-model.js";
 import { memoHomeRender, withHomeRender } from "./render-pass.js";
 export function createHomeLanes(root, {
   allowedHomeEntries, uniqueHomeEntries, homeMovieEntry, homeSeriesEntry, interleaveHomeEntries,
@@ -175,7 +176,9 @@ export function createHomeLanes(root, {
     const heroKeys = new Set(homeHeroCandidates().map(homeEntryKey));
     const seen = new Set([...heroKeys, ...homeTopEntries("today").map(homeEntryKey)]);
     return {
-      personal: takeDistinctHomeLane(homePersonalWallpaperEntries(), seen, 7, 0),
+      personal: takeDistinctHomeLane(
+        homePersonalWallpaperEntries(), seen, HOME_SPOTLIGHT_SLOTS, HOME_SPOTLIGHT_SLOTS,
+      ),
       discovered: takeDistinctHomeLane(activePersonalDiscoveries(), seen, 24, 0),
       explore: takeDistinctHomeLane(homeExploreEntries(), seen, 16),
       series: takeDistinctHomeLane(rotatingOrder(homePopularSeriesEntries(), "series"), seen, 16),
