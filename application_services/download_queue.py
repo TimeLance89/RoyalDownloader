@@ -259,9 +259,12 @@ def _episode_candidates(movie, slug, episode, known, refresh, cancelled, gate_se
     providers = list(episode_source_providers(provider_priority("series"), provider_priority("anime")))
     # Keep the explicitly selected source usable, including anime-only catalogs.
     if original_provider not in providers:
-        providers.insert(len(providers) - int("serienstream" in providers), original_provider)
+        providers.append(original_provider)
+    order = {provider: index for index, provider in enumerate(provider_order("series"))}
     preferred = _movie_provider(movie, slug) if getattr(movie, "_subscription_new_source", False) else ""
-    providers.sort(key=lambda provider: (provider != preferred, provider == "serienstream"))
+    providers.sort(key=lambda provider: (
+        provider != preferred, provider == "serienstream", order.get(provider, len(order)),
+    ))
     known = [movie, *known]
     title = strip_episode_suffix(movie.title) or movie.title
     aliases = None

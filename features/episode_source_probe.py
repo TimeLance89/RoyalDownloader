@@ -21,6 +21,23 @@ def episode_source_providers(series_providers, anime_providers):
     return tuple(sorted(providers, key=lambda provider: provider == "serienstream"))
 
 
+def huhu_series_tmdb_id(title, year, lookup, normalize):
+    """Resolve a series by exact TMDB identity before searching Huhu by title."""
+    try:
+        metadata = lookup(title, year=year) or {}
+    except Exception:  # noqa: BLE001 - Huhu's title search remains available
+        return ""
+    normalized_title = normalize(title)
+    if not normalized_title or normalized_title not in {
+        normalize(str(metadata.get(field) or "")) for field in ("title", "original_title")
+    }:
+        return ""
+    if year and str(metadata.get("year") or "") != str(year):
+        return ""
+    identity = str(metadata.get("tmdb_id") or "").strip()
+    return identity if identity.isascii() and identity.isdecimal() and identity.lstrip("0") else ""
+
+
 def episode_source_fingerprint(movie, hoster):
     """Keep a stable hoster identity without persisting URLs or signed queries."""
     try:

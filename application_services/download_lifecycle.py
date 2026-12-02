@@ -19,7 +19,7 @@ from features.monster_series_extension import (
     monster_source_episode_slug,
     parse_monster_virtual_episode,
 )
-from features.episode_source_probe import episode_source_fingerprints, episode_source_providers
+from features.episode_source_probe import episode_source_fingerprints, episode_source_providers, huhu_series_tmdb_id
 from features.subscription_languages import subscription_content_languages
 from media.downloader import DownloadJob
 from providers.aniworld import aniworld_episode_slug
@@ -1022,12 +1022,13 @@ def _fallback_get_series_unlocked(
     huhu_id = str(tmdb_id or "").strip() if provider == "huhu" else ""
     huhu_id = huhu_id if huhu_id.isascii() and huhu_id.isdecimal() else ""
     key = f"huhu:tmdb:{huhu_id}" if huhu_id else f"{provider}:{_norm_title(title)}"
+    error_key = "huhu:tmdb" if huhu_id else provider
     now = time.time()
     with state.fallback_series_cache_lock:
-        provider_error = state.fallback_provider_errors.get(provider)
+        provider_error = state.fallback_provider_errors.get(error_key)
         if provider_error and provider_error[0] > now:
             return None
-        state.fallback_provider_errors.pop(provider, None)
+        state.fallback_provider_errors.pop(error_key, None)
         cached = state.fallback_series_cache.get(key)
         if cached and cached[0] > now:
             return cached[1]
@@ -1066,13 +1067,13 @@ def _fallback_get_series_unlocked(
         # Nur eine kurze providerweite Sperre verhindert, dass derselbe Fehler
         # fuer jeden Alias und jede Episode sofort erneut ausgelöst wird.
         with state.fallback_series_cache_lock:
-            state.fallback_provider_errors[provider] = (
+            state.fallback_provider_errors[error_key] = (
                 now + appconfig.SERIES_PROVIDER_TRANSIENT_ERROR_TTL_SECONDS,
                 str(exc),
             )
         return None
     with state.fallback_series_cache_lock:
-        state.fallback_provider_errors.pop(provider, None)
+        state.fallback_provider_errors.pop(error_key, None)
     if provider in {"flixitv", "kinoking", "movie2k", "hdfilme_family"} and series and _norm_title(series.title) != _norm_title(title):
         return None
     if provider == "aniworld" and series and _norm_title(title) not in {
@@ -1109,12 +1110,7 @@ def find_episode_fallbacks(
     raise_on_error: bool = False,
     content_languages=None,
 ) -> List[FilmpalastMovie]:
-    """Lädt dieselbe Episode bei allen passenden Fallback-Katalogen.
-
-    ``limit=1`` startet den ersten exakten Treffer sofort. Weitere Kataloge
-    werden erst bei einem Laufzeitfehler dieses Treffers nachgeladen; so hält
-    ein langsamer oder gesperrter späterer Anbieter den Download nicht auf.
-    """
+    """Find exact episode matches, loading only as many sources as requested."""
     movies: List[FilmpalastMovie] = []
     seen_urls: set[str] = set()
     search_titles: List[str] = []
@@ -1154,9 +1150,13 @@ def find_episode_fallbacks(
     for provider in fallback_providers:
         if provider == source_provider or provider in skipped_providers:
             continue
+        lookup_id = tmdb_id
+        if provider == "huhu" and not lookup_id:
+            reference = state.series_cache.get(source_base_slug)
+            lookup_id = huhu_series_tmdb_id(title, getattr(reference, "year", ""), get_tmdb_series, _norm_title)
         series = None
         for search_title in search_titles:
-            series = _fallback_get_series(provider, search_title, tmdb_id=tmdb_id)
+            series = _fallback_get_series(provider, search_title, tmdb_id=lookup_id)
             if series:
                 break
         if not series:
