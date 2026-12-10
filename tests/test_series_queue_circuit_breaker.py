@@ -479,28 +479,46 @@ def test_source_unavailable_episode_stays_pending_with_backoff(monkeypatch):
     assert server.state.done_jobs == 0
 
 
-def test_source_unavailable_enters_long_term_retry_after_fast_window(monkeypatch):
+def test_source_budget_ends_job_but_records_subscription_sources(monkeypatch):
     slug = "serienstream:exact-show-s02e04"
-    movie = episode_movie("serienstream", slug, hosters=False)
-    job = new_job(slug, job_id="source-long-term")
-    job["source_retry_count"] = server.SOURCE_RETRY_FAST_ATTEMPTS
+    movie = episode_movie("serienstream", slug)
+    now = 100_000.0
+    job = new_job(slug, job_id="finished", created_at=now - 100_000)
+    job.update(source_retry_started_at=now - server.SOURCE_RETRY_BUDGET_SECONDS, source_retry_count=8)
     server.state.queue_jobs[job["job_id"]] = job
     server.state.queue_job_by_slug[slug] = job["job_id"]
     server.state.picked.add(slug)
     server.state.counted_queue_slugs.add(slug)
-    monkeypatch.setattr(server.time, "time", lambda: 1_000.0)
+    server.state.total_jobs = 1
+    entry = {"base_slug": "serienstream:exact-show", "known_slugs": [slug]}
+    monkeypatch.setattr(server.state, "watchlist", [entry])
+    monkeypatch.setattr(server, "_persist_watchlist_background", lambda: True)
+    monkeypatch.setattr(server.time, "time", lambda: now)
+
+    assert server._defer_provider_episode(movie, slug, Path("/tmp"), reason="provider_gate")
+    assert job["source_retry_count"] == 8
+    assert slug in server.state.picked
 
     assert server._defer_provider_episode(
-        movie, slug, Path("/tmp"), reason="source_unavailable",
+        movie, slug, Path("/tmp"), reason="source_unavailable", sources=[movie],
     )
 
-    logical = server.state.queue_jobs["source-long-term"]
-    assert logical["status"] == "waiting_provider"
-    assert logical["source_retry_count"] == server.SOURCE_RETRY_FAST_ATTEMPTS + 1
-    assert logical["next_retry_at"] == 1_000.0 + server.SOURCE_RETRY_LONG_SECONDS
-    assert logical["wait_reason"] == "source_unavailable"
-    assert "Langzeitprüfung" in logical["error"]
-    assert slug in server.state.provider_waiting_jobs
+    assert slug not in server.state.picked
+    assert slug not in server.state.provider_waiting_jobs
+    assert slug not in server.state.counted_queue_slugs
+    terminal = server.state.queue_history[0]
+    assert terminal["status"] == "failed"
+    assert terminal["wait_reason"] == "source_exhausted"
+    assert terminal["source_retry_count"] == 9
+    assert terminal["error"] == "Keine nutzbare Quelle gefunden"
+    record = entry["exhausted_source_retries"][slug]
+    assert len(record["fingerprints"]) == 1
+    assert record["fingerprints"] == terminal["source_retry_fingerprints"]
+
+    retried = server._retry_queue_job(terminal["job_id"])
+    assert retried["source_retry_count"] == 0
+    assert retried["source_retry_started_at"] == 0
+    assert retried["source_retry_fingerprints"] == []
 
 
 def test_source_waiting_episode_rotates_behind_actionable_queue_work(monkeypatch):
@@ -618,8 +636,8 @@ def test_waiting_episode_retries_fallback_without_serienstream_probe(
     monkeypatch.setattr(
         server,
         "run_download_queue",
-        lambda jobs, out_root, movie_fallbacks=None: calls.append(
-            (jobs, out_root, movie_fallbacks)
+        lambda jobs, out_root, movie_fallbacks=None, *, fallback_only=False: calls.append(
+            (jobs, out_root, movie_fallbacks, fallback_only)
         ) or {slug},
     )
     monkeypatch.setattr(
@@ -633,6 +651,7 @@ def test_waiting_episode_retries_fallback_without_serienstream_probe(
     assert server._retry_one_waiting_fallback()
     assert len(calls) == 1
     assert calls[0][0] == [(movie, slug)]
+    assert calls[0][3] is True
     assert slug not in server.state.provider_waiting_jobs
     assert slug not in server.state.preparing_queue_slugs
     assert not server.state.queue_prepare_lock.locked()
@@ -1056,8 +1075,8 @@ def test_existing_de_job_distinguishes_wrong_audio_from_broken_matching_source(m
     assert logical["language_checked_at"] == 1000.0
     assert server.state.done_jobs == 0
     if expected_reason == "language_unavailable":
-        assert logical["next_retry_at"] == 1900.0
-        assert logical["source_retry_count"] == 8
+        assert logical["next_retry_at"] == 1000.0 + server.SOURCE_RETRY_MAX_SECONDS
+        assert logical["source_retry_count"] == 9
         assert "DE" in logical["error"]
         primary.content_language = "en"
         server.state.fp_movies[slug] = primary
@@ -1141,3 +1160,199 @@ def test_overlapping_episode_probes_share_one_provider_series_catalog_lookup(mon
             assert calls == [("filmpalast", "Exact Show")]
         finally:
             release.set()
+
+
+def test_source_retries_yield_to_foreground_and_take_one_due_job(monkeypatch, tmp_path):
+    waiting = server.state.provider_waiting_jobs
+    now = server.time.time()
+    for episode, deadline in ((1, now - 30), (2, now - 60), (3, now + 600)):
+        slug = f"serienstream:fairness-show-s01e{episode:02d}"
+        movie = episode_movie("serienstream", slug)
+        job = new_job(slug)
+        server.state.queue_jobs[job["job_id"]] = job
+        server.state.queue_job_by_slug[slug] = job["job_id"]
+        server.state.picked.add(slug)
+        server.state.counted_queue_slugs.add(slug)
+        waiting[slug] = {
+            "movie": movie, "slug": slug, "out_root": tmp_path,
+            "movie_fallbacks": None, "next_retry_at": deadline,
+        }
+
+    pending = [SimpleNamespace(is_preparation_job=True)]
+    monkeypatch.setattr(server.state.dl_queue, "pending_jobs", lambda: list(pending))
+    calls = []
+
+    def prepare(jobs, *_args, fallback_only, **_kwargs):
+        slug = jobs[0][1]
+        assert slug in server.state.preparing_queue_slugs
+        assert fallback_only is False
+        calls.append(slug)
+        return {slug}
+
+    monkeypatch.setattr(server, "run_download_queue", prepare)
+    assert server._resume_waiting_provider_jobs() is False
+    assert len(waiting) == 3
+    pending.clear()
+
+    assert server._resume_waiting_provider_jobs() is True
+    assert calls == ["serienstream:fairness-show-s01e02"]
+    assert len(waiting) == 2
+    assert not server.state.preparing_queue_slugs
+    assert not server.state.queue_prepare_lock.locked()
+
+
+@pytest.mark.parametrize("wait_reason,next_retry_at", [
+    ("source_unavailable", 100_000.0),
+    ("provider_gate", 100_090.0),
+])
+def test_restore_starts_source_retries_while_another_job_is_unresolved(
+    monkeypatch, tmp_path, wait_reason, next_retry_at,
+):
+    waiting_slug = "serienstream:restore-show-s01e01"
+    blocked_slug = "serienstream:restore-show-s01e02"
+    for slug in (waiting_slug, blocked_slug):
+        job = new_job(slug)
+        if slug == waiting_slug:
+            job.update(status="waiting_provider", wait_reason=wait_reason, next_retry_at=150_000.0,
+                       language_checked_at=99_000.0, source_retry_count=9, source_retry_started_at=1000.0)
+        server.state.queue_jobs[job["job_id"]] = job
+        server.state.queue_job_by_slug[slug] = job["job_id"]
+        server.state.picked.add(slug)
+    monkeypatch.setattr(server, "_episode_placeholder", lambda slug: episode_movie("serienstream", slug))
+    monkeypatch.setattr(server, "_content_already_available", lambda _movie, slug: (
+        (True, "blocked") if slug == blocked_slug else (False, "")
+    ))
+    monkeypatch.setattr(server, "_is_jellyfin_safety_block", lambda reason: reason == "blocked")
+    monkeypatch.setattr(server.state, "provider_retry_wake_event", threading.Event())
+    monkeypatch.setattr(server.state, "save_path", str(tmp_path))
+    starts, logs = [], []
+    monkeypatch.setattr(server, "_ensure_provider_retry_worker",
+                        lambda: starts.append(list(server.state.provider_waiting_jobs)))
+
+    def next_pass(seconds):
+        assert seconds == 60
+        assert starts == [[waiting_slug]], logs
+        assert server.state.provider_retry_wake_event.is_set()
+        server.state.picked.discard(blocked_slug)
+
+    from api import api_queue_router
+    monkeypatch.setattr(server.appconfig, "SERIES_FALLBACK_RETRY_SECONDS", 90)
+    monkeypatch.setattr(api_queue_router, "log", lambda *details: logs.append(details))
+    monkeypatch.setattr(api_queue_router, "time", SimpleNamespace(sleep=next_pass, time=lambda: 100_000.0))
+    api_queue_router.restore_persisted_queue()
+    assert server.state.provider_waiting_jobs[waiting_slug]["next_retry_at"] == next_retry_at
+
+
+@pytest.mark.parametrize("provider,slug,title,tmdb_id", [
+    ("serienstream", "serienstream:ritus-s01e06", "Ritus", 341774),
+    ("vidrift", "vidrift:243360-s1e6", "Ludwig - Mörderische Rätsel", 243360),
+])
+def test_queue_resolves_first_configured_huhu_by_tmdb_even_during_serienstream_pause(
+    monkeypatch, tmp_path, provider, slug, title, tmdb_id,
+):
+    huhu_slug = f"huhu:{tmdb_id}:series-s01e06"
+    huhu = episode_movie("huhu", huhu_slug, title=f"{title} S01E06")
+    series = FilmpalastSeries(title, f"huhu:{tmdb_id}:tmdb", "https://huhu.to/item",
+                             seasons={1: [SeriesEpisode(1, 6, huhu_slug, huhu.url)]})
+    calls = []
+    server.state.picked.add(slug)
+    server.state.provider_health.mark_blocked("serienstream", "captcha_gate")
+    server.state.fallback_provider_errors["huhu"] = (server.time.time() + 60, "Title search HTTP 500")
+    def lookup(*_args, **_kwargs):
+        assert provider == "serienstream", "an embed slug already carries an exact TMDB identity"
+        return {"title": title, "tmdb_id": tmdb_id, "year": "2026"}
+
+    monkeypatch.setattr(server, "get_tmdb_series", lookup)
+    monkeypatch.setattr(server, "_episode_fallback_aliases", lambda *_args: ())
+    order = ["huhu", "moflix", "vidrift", "serienstream"]
+    monkeypatch.setattr(server, "provider_order", lambda _kind: order)
+    monkeypatch.setattr(server, "provider_priority", lambda kind: order if kind == "series" else [])
+    monkeypatch.setattr(server, "_search_series_for_provider", lambda *_: pytest.fail("unnecessary title search"))
+
+    def load_series(provider, value):
+        calls.append((provider, value))
+        return series
+
+    monkeypatch.setattr(server, "_load_series_for_provider", load_series)
+    monkeypatch.setattr(server, "load_movie_for_slug", lambda value: huhu if value == huhu_slug else pytest.fail(value))
+    monkeypatch.setattr(server, "_extract_from_movie", lambda candidate, *_args, **_kwargs:
+                        SimpleNamespace(stream_info=("stream", "hls"), gated=False) if candidate is huhu else pytest.fail(candidate))
+    monkeypatch.setattr(server, "_enqueue_hoster_attempt", lambda **kwargs: kwargs["movie"] is huhu)
+    jobs = [(episode_movie(provider, slug, title=f"{title} S01E06", hosters=False), slug)]
+    assert server.run_download_queue(jobs, tmp_path, start_queue=False) == {slug}
+    assert calls == [("huhu", f"huhu:{tmdb_id}:tmdb")]
+
+
+@pytest.mark.parametrize("title,year,expected", [
+    ("Ritus", "2026", "341774"),
+    ("Ritus", "2025", ""),
+    ("Ritu", "2026", ""),
+])
+def test_huhu_tmdb_lookup_requires_exact_series_identity(title, year, expected):
+    from features.episode_source_probe import huhu_series_tmdb_id
+
+    def lookup(query, *, year):
+        return {"title": "Ritus", "year": "2026", "tmdb_id": 341774}
+
+    assert huhu_series_tmdb_id(title, year, lookup, str.casefold) == expected
+
+
+def test_restored_vidrift_episode_keeps_title_for_filmpalast_fallback(monkeypatch, tmp_path):
+    slug = "vidrift:243360-s1e4"
+    title = "Ludwig - Mörderische Rätsel"
+    job = new_job(slug, title=f"{title} S01E04")
+    job.update(status="waiting_provider", content_language="de")
+    server.state.queue_jobs[job["job_id"]] = job
+    server.state.queue_job_by_slug[slug] = job["job_id"]
+    server.state.picked.add(slug)
+    monkeypatch.setattr(server, "_content_already_available", lambda *_: (False, ""))
+    monkeypatch.setattr(server.state, "save_path", str(tmp_path))
+    order = ["huhu", "filmpalast", "vidrift"]
+    monkeypatch.setattr(server, "provider_order", lambda _kind: order)
+    monkeypatch.setattr(server, "provider_priority", lambda kind: order if kind == "series" else [])
+    requests = []
+
+    def find(title, season, episode, **kwargs):
+        source, = set(server.PROVIDER_CATALOG) - kwargs["excluded_providers"]
+        requests.append((source, title, season, episode, kwargs["aliases"]))
+        return [episode_movie(source, slug)] if source == "filmpalast" else []
+
+    monkeypatch.setattr(server, "find_episode_fallbacks", find)
+
+    def metadata(query, tmdb_id):
+        assert (query, tmdb_id) == (title, "243360")
+        return {"title": title, "original_title": "Ludwig"}
+
+    monkeypatch.setattr(server, "get_tmdb_series", metadata)
+    from application_services.download_queue import _episode_candidates
+    from api.api_queue_router import restore_persisted_queue
+
+    restore_persisted_queue()
+    movie = server.state.provider_waiting_jobs[slug]["movie"]
+    assert movie.title == f"{title} S01E04"
+    candidates = _episode_candidates(movie, slug, (slug.rsplit("-", 1)[0], 1, 4), [], False, None, [False])
+    assert next(candidates).provider == "filmpalast"
+    assert requests == [(provider, title, 1, 4, ("Ludwig",)) for provider in order[:2]]
+
+
+def test_gate_retries_alternatives_before_the_serienstream_probe(monkeypatch, tmp_path):
+    slug = "serienstream:ritus-s01e06"
+    server.state.picked.add(slug)
+    server.state.counted_queue_slugs.add(slug)
+    now = [1000.0]
+    server.state.provider_health = ProviderHealth(
+        tmp_path / "long-cooldown.json", initial_cooldown=900, maximum_cooldown=900, clock=lambda: now[0],
+    )
+    server.state.provider_health.mark_blocked("serienstream", "captcha_gate")
+    monkeypatch.setattr(server.time, "time", lambda: now[0])
+    monkeypatch.setattr(server.appconfig, "SERIES_FALLBACK_RETRY_SECONDS", 90)
+    attempts = []
+    monkeypatch.setattr(server, "run_download_queue", lambda *args, **kwargs: attempts.append(kwargs) or {slug})
+
+    assert server._defer_provider_episode(episode_movie("serienstream", slug), slug, tmp_path)
+    assert server.state.provider_waiting_jobs[slug]["next_retry_at"] == 1090
+    assert server.state.provider_health.next_probe_at("serienstream") == 1900
+    assert not server._retry_one_waiting_fallback()
+    now[0] = 1090
+    assert server._retry_one_waiting_fallback()
+    assert attempts[0]["fallback_only"] is True

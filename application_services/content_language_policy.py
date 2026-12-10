@@ -224,10 +224,9 @@ def _mix_series_provider_results(
             identity = _series_result_identity(result, provider, years_by_title)
             grouped.setdefault(identity, []).append((provider, result))
 
-    seen = claimed_identities if claimed_identities is not None else set()
     groups = []
     for identity, matches in grouped.items():
-        if _claim_series_identity(identity, seen):
+        if claimed_identities is not None and _claim_series_identity(identity, claimed_identities):
             continue
         languages = {
             _provider_language(provider)

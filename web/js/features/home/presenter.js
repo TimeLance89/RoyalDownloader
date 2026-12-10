@@ -70,9 +70,12 @@ export function createHomePresenter(root, {
       if (railId === "top") return renderTop(lanes.top);
       const definition = homeRailDefinition(railId);
       if (!definition) return;
+      const personal = railId === "personal";
       renderHomeRail(definition.trackId, lanes[railId] || [], {
-        ranked: Boolean(definition.ranked), layout: definition.layout || "rail",
-        wallpaperOnly: Boolean(definition.wallpaperOnly),
+        ranked: Boolean(definition.ranked),
+        layout: personal && !lanes.personalSpotlight ? "compact" : definition.layout || "rail",
+        wallpaperOnly: Boolean(definition.wallpaperOnly && lanes.personalSpotlight),
+        showEmpty: !personal,
       });
     });
     if (currentHomeLayout().hero_visible) scheduleHomeHeroRotation();

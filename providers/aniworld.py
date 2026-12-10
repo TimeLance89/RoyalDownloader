@@ -138,6 +138,15 @@ class AniWorldScraper:
         response.raise_for_status()
         return BeautifulSoup(response.content, "lxml")
 
+    def _detail_soup(self, url: str) -> BeautifulSoup:
+        try:
+            return self._soup(url)
+        except requests.RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            if status is not None and not 500 <= status <= 599:
+                raise
+            return self._soup(url)
+
     def browse(
         self,
         mode: str = "latest",
@@ -172,12 +181,19 @@ class AniWorldScraper:
             entries = self._parse_updates(self._soup(BASE_URL))
         else:
             url = {
-                "latest": f"{BASE_URL}/neu",
+                "latest": BASE_URL,
                 "popular": f"{BASE_URL}/beliebte-animes",
                 "trending": BASE_URL,
             }[mode]
             soup = self._soup(url)
-            if mode == "trending":
+            section = soup.select_one({
+                "latest": '[aria-labelledby="v2-new-title"]',
+                "trending": "#v2-rank-now",
+                "popular": "main",
+            }[mode])
+            if section is not None:
+                entries = self._parse_cards(section)
+            elif mode == "trending":
                 heading = next(
                     (
                         node for node in soup.find_all(["h1", "h2", "h3"])
@@ -257,7 +273,7 @@ class AniWorldScraper:
             raise ValueError("AniWorld-Suche enthält keine verwertbare Antwort.")
         for item in results:
             link = str(item.get("link") or "")
-            match = re.fullmatch(r"/anime/stream/([a-z0-9-]+)", link)
+            match = re.fullmatch(r"/anime/(?:stream/)?([a-z0-9-]+)", link)
             if not match or match.group(1) in seen:
                 continue
             slug = match.group(1)
@@ -293,6 +309,19 @@ class AniWorldScraper:
                 return cached[1]
             raise
         entries: dict[str, AniWorldAnime] = {}
+        for row in soup.select(".series-list .series-item"):
+            anchor = row.select_one("a[href]")
+            match = re.fullmatch(r"/anime/([a-z0-9-]+)", anchor.get("href", "")) if anchor else None
+            if match:
+                slug = match.group(1)
+                title = anchor.get_text(" ", strip=True)
+                if title:
+                    search_text = str(row.get("data-search") or "")
+                    aliases = search_text.casefold().removeprefix(title.casefold()).strip()
+                    entries[slug] = AniWorldAnime(
+                        id=slug, title=title,
+                        alternative_titles=[value.strip() for value in aliases.split(",") if value.strip()],
+                    )
         for group in soup.select("#seriesContainer .genre"):
             heading = group.select_one(".seriesGenreList h3")
             genre = heading.get_text(" ", strip=True) if heading else ""
@@ -332,7 +361,7 @@ class AniWorldScraper:
                 title=anime.title,
                 base_slug=f"{SOURCE_PREFIX}{anime.id}",
                 sample_slug=f"{SOURCE_PREFIX}{anime.id}",
-                sample_url=f"{BASE_URL}/anime/stream/{anime.id}",
+                sample_url=f"{BASE_URL}/anime/{anime.id}",
                 year=anime.year,
                 cover_url=anime.cover_url,
             )
@@ -353,13 +382,13 @@ class AniWorldScraper:
                 season=episode.season,
                 episode=episode.number,
                 slug=aniworld_episode_slug(anime.id, tracks[0] if tracks else "dub", episode.season, episode.number),
-                url=f"{BASE_URL}/anime/stream/{anime.id}/staffel-{episode.season}/episode-{episode.number}",
+                url=f"{BASE_URL}/anime/{anime.id}/staffel-{episode.season}/episode-{episode.number}",
                 release_name=episode.title,
                 content_languages=tuple(provider_track_language("aniworld", track) for track in tracks),
             ))
         series = FilmpalastSeries(
             title=anime.title, base_slug=f"{SOURCE_PREFIX}{anime.id}",
-            url=f"{BASE_URL}/anime/stream/{anime.id}",
+            url=f"{BASE_URL}/anime/{anime.id}",
             cover_url=anime.cover_url, description=anime.description,
             genres=anime.genres, seasons=seasons, year=anime.year,
         )
@@ -383,13 +412,13 @@ class AniWorldScraper:
                     return cached_cover
 
         response = requests.get(
-            f"{BASE_URL}/anime/stream/{anime_id}",
+            f"{BASE_URL}/anime/{anime_id}",
             headers=dict(self.session.headers),
             timeout=20,
         )
         response.raise_for_status()
         soup = BeautifulSoup(response.content, "lxml")
-        cover = self._image_source(soup.select_one(".seriesCoverBox img"))
+        cover = self._image_source(soup.select_one(".seriesCoverBox img, .series-hero__poster img"))
         absolute = self._abs(cover) if cover else ""
         hostname = (urlsplit(absolute).hostname or "").casefold()
         if hostname not in {"aniworld.to", "www.aniworld.to"}:
@@ -439,19 +468,19 @@ class AniWorldScraper:
     def _parse_cards(self, soup: BeautifulSoup) -> list[AniWorldAnime]:
         entries: list[AniWorldAnime] = []
         seen: set[str] = set()
-        for anchor in soup.select('a[href^="/anime/stream/"]'):
+        for anchor in soup.select('a[href^="/anime/stream/"], a.v2-poster, a.show-card'):
             match = re.fullmatch(
-                r"/anime/stream/([a-z0-9-]+)",
+                r"/anime/(?:stream/)?([a-z0-9-]+)",
                 str(anchor.get("href") or "").rstrip("/"),
             )
             if not match or match.group(1) in seen:
                 continue
             slug = match.group(1)
-            heading = anchor.select_one("h3")
+            heading = anchor.select_one(".v2-poster__title, h3")
             image = anchor.select_one("img")
-            genre_node = anchor.select_one("small")
-            title = (heading.get_text(" ", strip=True) if heading else "") or str(
-                image.get("alt") if image else ""
+            genre_node = anchor.select_one(".v2-poster__meta, small")
+            title = self._attr_or_text(heading, "title") or str(
+                (image.get("alt") or "") if image else ""
             ).split(" Cover", 1)[0].strip()
             if not title:
                 title = anchor.get_text(" ", strip=True)
@@ -482,17 +511,17 @@ class AniWorldScraper:
     def _parse_updates(self, soup: BeautifulSoup) -> list[AniWorldAnime]:
         entries: dict[str, AniWorldAnime] = {}
         order: list[str] = []
-        selector = '.newEpisodeList a[href*="/staffel-"][href*="/episode-"]'
+        selector = '.newEpisodeList a[href*="/staffel-"][href*="/episode-"], a.le2__row'
         for anchor in soup.select(selector):
             match = re.fullmatch(
-                r"/anime/stream/([a-z0-9-]+)/staffel-(\d+)/episode-(\d+)",
+                r"/anime/(?:stream/)?([a-z0-9-]+)/staffel-(\d+)/episode-(\d+)",
                 str(anchor.get("href") or "").rstrip("/"),
             )
             if not match:
                 continue
             slug, season_raw, episode_raw = match.groups()
             row = anchor.parent
-            title_node = anchor.select_one("strong")
+            title_node = anchor.select_one(".le2__name-text, strong")
             title = title_node.get_text(" ", strip=True) if title_node else ""
             if not title:
                 continue
@@ -505,17 +534,10 @@ class AniWorldScraper:
                     latest_episode=int(episode_raw),
                 )
             entry = entries[slug]
-            sources = {
-                urlsplit(str(image.get("src") or image.get("data-src") or "")).path.rsplit("/", 1)[-1].casefold()
-                for image in row.select("img.flag")
-            }
-            for track, marker in (
-                ("dub", "german.svg"),
-                ("sub", "japanese-german.svg"),
-                ("eng", "japanese-english.svg"),
-            ):
-                if marker in sources and track not in entry.latest_tracks:
-                    entry.latest_tracks.append(track)
+            if (entry.latest_season, entry.latest_episode) == (int(season_raw), int(episode_raw)):
+                for track in self._episode_tracks(anchor if "le2__row" in anchor.get("class", []) else row):
+                    if track not in entry.latest_tracks:
+                        entry.latest_tracks.append(track)
         return [entries[slug] for slug in order]
 
     def get_anime(self, anime_id: str, force: bool = False) -> AniWorldAnime:
@@ -525,8 +547,8 @@ class AniWorldScraper:
             if cached and not force and time.time() - cached[0] < 300:
                 return cached[1]
 
-        base_url = f"{BASE_URL}/anime/stream/{anime_id}"
-        soup = self._soup(base_url)
+        base_url = f"{BASE_URL}/anime/{anime_id}"
+        soup = self._detail_soup(base_url)
         title_node = soup.select_one("h1[itemprop=name]") or soup.find("h1")
         if not title_node:
             raise LookupError("AniWorld-Anime nicht gefunden.")
@@ -536,26 +558,21 @@ class AniWorldScraper:
             for value in str(title_node.get("data-alternativetitles") or "").split(",")
             if value.strip()
         ]
-        cover_node = soup.select_one(".seriesCoverBox img")
+        cover_node = soup.select_one(".seriesCoverBox img, .series-hero__poster img")
         cover = self._image_source(cover_node)
         backdrop = soup.select_one(".SeriesSection .backdrop")
         banner_match = re.search(
             r"url\(['\"]?([^'\")]+)",
             str(backdrop.get("style") if backdrop else ""),
         )
-        year_node = soup.select_one("[itemprop=startDate]")
+        year_node = soup.select_one('[itemprop=startDate], .series-hero__meta a[href^="/jahr/"]')
         year_match = re.search(
             r"\b(19|20)\d{2}\b", year_node.get_text(" ") if year_node else ""
         )
         end_year_node = soup.select_one("[itemprop=endDate]")
         end_year = end_year_node.get_text(" ", strip=True) if end_year_node else ""
-        description_node = soup.select_one("[data-full-description]") or soup.select_one(
-            "[itemprop=description]"
-        )
-        description = (
-            str(description_node.get("data-full-description") or "").strip()
-            or (description_node.get_text(" ", strip=True) if description_node else "")
-        )
+        description_node = soup.select_one("[data-full-description], [itemprop=description], [data-desc-body]")
+        description = self._attr_or_text(description_node, "data-full-description")
         genres = list(
             dict.fromkeys(
                 anchor.get_text(" ", strip=True)
@@ -567,7 +584,7 @@ class AniWorldScraper:
             {
                 int(match)
                 for match in re.findall(
-                    rf"/anime/stream/{re.escape(anime_id)}/staffel-(\d+)",
+                    rf"/anime/(?:stream/)?{re.escape(anime_id)}/staffel-(\d+)(?![\d/])",
                     str(soup),
                 )
                 if int(match) > 0
@@ -575,17 +592,17 @@ class AniWorldScraper:
         ) or [1]
 
         has_movies = bool(soup.select_one(
-            f'a[href="/anime/stream/{anime_id}/filme"]'
+            f'a[href="/anime/stream/{anime_id}/filme"], a[href="/anime/{anime_id}/filme"]'
         ))
 
         episodes: list[AniWorldEpisode] = []
         for season in season_numbers:
             season_soup = (
-                soup if season == 1 else self._soup(f"{base_url}/staffel-{season}")
+                soup if season == 1 else self._detail_soup(f"{base_url}/staffel-{season}")
             )
             episodes.extend(self._episodes_from_soup(season_soup, season))
         if has_movies:
-            movie_soup = self._soup(f"{base_url}/filme")
+            movie_soup = self._detail_soup(f"{base_url}/filme")
             episodes.extend(self._episodes_from_soup(movie_soup, 0))
         translations = {
             track: sum(track in episode.tracks for episode in episodes)
@@ -676,36 +693,38 @@ class AniWorldScraper:
         ))
 
     @staticmethod
+    def _episode_tracks(node) -> tuple[str, ...]:
+        markers = {
+            urlsplit(str(image.get("src") or image.get("data-src") or "")).path.rsplit("/", 1)[-1].casefold()
+            for image in node.select("img.flag")
+        }
+        selectors = {
+            "dub": '.lang-chip--dub use[href="#icon-flag-german"]',
+            "sub": '.lang-chip--sub use[href="#icon-flag-german"]',
+            "eng": '.lang-chip--sub use[href="#icon-flag-english"]',
+        }
+        return tuple(track for track, marker in (
+            ("dub", "german.svg"), ("sub", "japanese-german.svg"), ("eng", "japanese-english.svg"),
+        ) if marker in markers or node.select_one(selectors[track]))
+
+    @staticmethod
     def _episodes_from_soup(soup: BeautifulSoup, season: int) -> list[AniWorldEpisode]:
         episodes: list[AniWorldEpisode] = []
         seen: set[int] = set()
-        for row in soup.select("table.seasonEpisodesList tbody tr"):
+        for row in soup.select("table.seasonEpisodesList tbody tr, table.episode-table tr.episode-row"):
             link = row.select_one('a[href*="/episode-"]') or row.select_one(
                 'a[href*="/film-"]'
             )
             match = re.search(
                 r"/(?:episode|film)-(\d+)",
-                str(link.get("href") if link else ""),
+                str(link.get("href") if link else row.get("onclick") or ""),
             )
             if not match or int(match.group(1)) in seen:
                 continue
             number = int(match.group(1))
             seen.add(number)
-            title_node = row.select_one(".seasonEpisodeTitle strong")
-            original_node = row.select_one(".seasonEpisodeTitle span")
-            sources = {
-                urlsplit(str(image.get("src") or "")).path.rsplit("/", 1)[-1].casefold()
-                for image in row.select("img.flag")
-            }
-            tracks = tuple(
-                track
-                for track, marker in (
-                    ("dub", "german.svg"),
-                    ("sub", "japanese-german.svg"),
-                    ("eng", "japanese-english.svg"),
-                )
-                if marker in sources
-            )
+            title_node = row.select_one(".seasonEpisodeTitle strong, .episode-title-ger")
+            original_node = row.select_one(".seasonEpisodeTitle span, .episode-title-eng")
             episodes.append(
                 AniWorldEpisode(
                     season=season,
@@ -714,10 +733,10 @@ class AniWorldScraper:
                     original_title=(
                         original_node.get_text(" ", strip=True) if original_node else ""
                     ),
-                    tracks=tracks,
+                    tracks=AniWorldScraper._episode_tracks(row),
                     hosters=tuple(dict.fromkeys(
                         str(icon.get("title") or "").strip()
-                        for icon in row.select("i.icon[title]")
+                        for icon in row.select("i.icon[title], img.watch-link[title]")
                         if str(icon.get("title") or "").strip()
                     )),
                     kind="movie" if season == 0 else "episode",
@@ -736,23 +755,28 @@ class AniWorldScraper:
             raise ValueError(f"Ungültige AniWorld-Sprachspur: {slug}")
         anime = self.get_anime(anime_id)
         url = (
-            f"{BASE_URL}/anime/stream/{anime_id}/filme/film-{episode}"
+            f"{BASE_URL}/anime/{anime_id}/filme/film-{episode}"
             if season == 0
-            else f"{BASE_URL}/anime/stream/{anime_id}/staffel-{season}/episode-{episode}"
+            else f"{BASE_URL}/anime/{anime_id}/staffel-{season}/episode-{episode}"
         )
         soup = self._soup(url)
         language_id = TRACK_LANGUAGE_IDS[track]
         hosters: list[HosterInfo] = []
         seen: set[str] = set()
-        for node in soup.select(f'[data-link-target][data-lang-key="{language_id}"]'):
-            target = html.unescape(str(node.get("data-link-target") or "").strip())
+        for node in soup.select(
+            f'[data-link-target][data-lang-key="{language_id}"], '
+            f'[data-play-url][data-language-id="{language_id}"]'
+        ):
+            target = html.unescape(str(node.get("data-link-target") or node.get("data-play-url") or "").strip())
             if not target or target in seen:
                 continue
+            if node.has_attr("data-play-url") and not self.is_redirect_url(self._abs(target)):
+                continue
             seen.add(target)
-            name_node = node.select_one("h4")
+            name = self._attr_or_text(node.select_one("h4"), "title")
             hosters.append(
                 HosterInfo(
-                    name=name_node.get_text(" ", strip=True) if name_node else "Hoster",
+                    name=str(node.get("data-provider-name") or name or "Hoster"),
                     url=self._abs(target),
                     language=TRACK_LABELS[track],
                 )
@@ -772,7 +796,10 @@ class AniWorldScraper:
 
     @staticmethod
     def is_redirect_url(url: str) -> bool:
-        return REDIRECT_MARKER in str(url or "") and "aniworld.to" in str(url or "")
+        parsed = urlsplit(str(url or ""))
+        return parsed.hostname in {"aniworld.to", "www.aniworld.to"} and (
+            parsed.path.startswith(REDIRECT_MARKER) or (parsed.path == "/r" and bool(parsed.query))
+        )
 
     def resolve_play_url(self, url: str, referer: str = "") -> str | None:
         if not self.is_redirect_url(url):

@@ -4,6 +4,10 @@
 
 import math
 
+from core.queue_jobs import (
+    SOURCE_RETRY_BASE_SECONDS, SOURCE_RETRY_MAX_SECONDS, SOURCE_RETRY_BUDGET_SECONDS,
+    SOURCE_RETRY_MIN_ATTEMPTS, source_retry_after_failure,
+)
 from integrations.jellyfin_reads import background_inventory_reads
 
 from application_services.runtime import (
@@ -15,10 +19,11 @@ from features.monster_series_extension import (
     monster_source_episode_slug,
     parse_monster_virtual_episode,
 )
-from features.episode_source_probe import episode_source_providers
+from features.episode_source_probe import episode_source_fingerprints, episode_source_providers, huhu_series_tmdb_id
 from features.subscription_languages import subscription_content_languages
 from media.downloader import DownloadJob
 from providers.aniworld import aniworld_episode_slug
+from providers.tmdb_embeds import tmdb_embed_series_id
 from application_services.media_scans import request_media_scan, media_scan_manager
 
 globals().update(import_backend_namespace())
@@ -162,6 +167,23 @@ def on_job_done(
             total_jobs = state.total_jobs
             successful_jobs = len(state.done_slugs)
             failed_jobs = max(0, done_jobs - successful_jobs)
+        exhausted = not ok and current and current.get("wait_reason") == "source_exhausted" and msg != "Abgebrochen"
+        exhausted_subscription = False
+        if exhausted:
+            parsed = parse_episode_slug(slug)
+            with state.watchlist_lock:
+                for entry in state.watchlist:
+                    if slug in entry.get("known_slugs", ()) or (parsed and parsed[0] == entry.get("base_slug")):
+                        exhausted_subscription = True
+                        records = entry.setdefault("exhausted_source_retries", {})
+                        previous = (records.get(slug) or {}).get("fingerprints") or []
+                        observed = current.get("source_retry_fingerprints") or []
+                        records[slug] = {
+                            "fingerprints": sorted(set(previous) | set(observed))[:256],
+                            "next_check": time.time() + SOURCE_RETRY_MAX_SECONDS,
+                        }
+    if exhausted_subscription:
+        _persist_watchlist_background()
     if hoster_url:
         state.hoster_intel.record_download(hoster_url, ok)
     if ok:
@@ -189,6 +211,10 @@ def on_job_done(
             expected_attempt_id=attempt_id,
         )
         _persist_queue_state()
+        if exhausted and terminal_job:
+            store = getattr(state, "personal_requests", None)
+            if store is not None and hasattr(store, "mark_source_retry_classified"):
+                store.mark_source_retry_classified([terminal_job["job_id"]])
         watchlist_changed = False
         parsed_episode = parse_episode_slug(slug)
         with state.watchlist_lock:
@@ -212,6 +238,7 @@ def on_job_done(
                 if ok:
                     pending.discard(slug)
                     failures.pop(slug, None)
+                    (entry.get("exhausted_source_retries") or {}).pop(slug, None)
                     _record_watchlist_download_notification(
                         entry, slug, audio_check_status=(terminal_job or {}).get("audio_check_status", ""),
                     )
@@ -663,46 +690,8 @@ def _waiting_retry_due(item: dict, now: float | None = None) -> bool:
     return now >= _waiting_retry_at(item)
 
 
-def _resume_waiting_provider_jobs(first_item: Optional[dict] = None) -> None:
-    preferred = first_item
-    while state.provider_health.request_allowed("serienstream"):
-        with state.queue_claim_lock:
-            now = time.time()
-            item = preferred
-            preferred = None
-            if item is not None and not _waiting_retry_due(item, now):
-                item = None
-            if item is None:
-                item = next(
-                    (
-                        candidate
-                        for candidate in state.provider_waiting_jobs.values()
-                        if _waiting_retry_due(candidate, now)
-                    ),
-                    None,
-                )
-            if item is None:
-                return
-            slug = item["slug"]
-            state.provider_waiting_jobs.pop(slug, None)
-            claimed = slug in state.picked and slug in state.counted_queue_slugs
-        if not claimed:
-            continue
-        try:
-            with state.queue_prepare_lock:
-                run_download_queue(
-                    [(item["movie"], slug)],
-                    item["out_root"],
-                    movie_fallbacks=item["movie_fallbacks"],
-                )
-        except Exception as exc:
-            log(f"Provider-Retry für «{slug}» fehlgeschlagen: {exc}", "warn")
-            _mark_serienstream_blocked("probe_failed", str(exc))
-            _defer_provider_episode(
-                item["movie"], slug, item["out_root"], item["movie_fallbacks"],
-                reason=item.get("wait_reason") or "provider_gate",
-            )
-            return
+def _resume_waiting_provider_jobs(first_item: Optional[dict] = None) -> bool:
+    return _retry_one_waiting_episode(HEALTHY, first_item)
 
 
 def _execute_provider_probe(item: Optional[dict]) -> None:
@@ -727,67 +716,83 @@ def _execute_provider_probe(item: Optional[dict]) -> None:
 
 
 def _retry_one_waiting_fallback() -> bool:
-    """Prüft genau eine wartende Episode erneut ausschließlich bei Fallbacks.
+    """Run one background attempt while SerienStream remains in cooldown."""
+    return _retry_one_waiting_episode(COOLDOWN)
 
-    SerienStream bleibt dabei im Cooldown und wird von ``run_download_queue``
-    nicht angefragt. Das verhindert, dass ein kurzer Huhu-/Moflix-Aussetzer eine
-    Episode unnötig bis zur deutlich späteren SerienStream-Probe festhält.
-    """
+
+def _retry_one_waiting_episode(provider_state: str, preferred: Optional[dict] = None) -> bool:
+    """Reserve at most one retry, after scheduled preparations have had priority."""
     if not state.queue_prepare_lock.acquire(blocking=False):
         return False
     item = None
-    slug = ""
     try:
-        if state.provider_health.status("serienstream")["state"] != COOLDOWN:
+        status = state.provider_health.status("serienstream")
+        if status["state"] != provider_state:
+            return False
+        if provider_state == COOLDOWN and status["remaining_seconds"] <= 0:
+            return False
+        if any(getattr(job, "is_preparation_job", False)
+               for job in state.dl_queue.pending_jobs() + state.dl_queue.active_jobs()):
             return False
         with state.queue_claim_lock:
             now = time.time()
-            item = next(
-                (
-                    candidate
-                    for candidate in state.provider_waiting_jobs.values()
-                    if _waiting_retry_due(candidate, now)
-                ),
-                None,
-            )
+            waiting = state.provider_waiting_jobs
+            for slug in list(waiting):
+                if slug not in state.picked or slug not in state.counted_queue_slugs:
+                    waiting.pop(slug)
+            if (preferred is not None
+                    and waiting.get(preferred["slug"]) is preferred
+                    and _waiting_retry_due(preferred, now)):
+                item = preferred
+            else:
+                item = min(
+                    (candidate for candidate in waiting.values()
+                     if _waiting_retry_due(candidate, now)),
+                    key=_waiting_retry_at,
+                    default=None,
+                )
             if item is None:
                 return False
             slug = item["slug"]
-            state.provider_waiting_jobs.pop(slug, None)
-            if slug not in state.picked or slug not in state.counted_queue_slugs:
-                return False
+            waiting.pop(slug)
             state.preparing_queue_slugs.add(slug)
             _update_queue_job(slug, persist=False, status="preparing")
         parsed = parse_episode_slug(slug)
-        label = (
-            f"S{parsed[1]:02d}E{parsed[2]:02d}" if parsed else slug
-        )
-        log(f"Fallback wird kontrolliert erneut geprüft: {label}.")
+        label = f"S{parsed[1]:02d}E{parsed[2]:02d}" if parsed else slug
+        log(f"Quellen-Wiederholung gestartet: {label}.")
         broadcast({"type": "queue_update", "queue": build_queue_payload()})
-        run_download_queue(
+        queued = run_download_queue(
             [(item["movie"], slug)],
             item["out_root"],
             movie_fallbacks=item["movie_fallbacks"],
+            fallback_only=provider_state == COOLDOWN,
         )
+        if slug not in (queued or ()) and _queue_slug_claimed(slug):
+            raise RuntimeError("Quellenprüfung endete ohne Ergebnis")
         return True
     except Exception as exc:
-        log(f"Fallback-Wiederholung für «{slug}» fehlgeschlagen: {exc}", "warn")
-        if item is not None and slug:
-            _defer_provider_episode(
-                item["movie"], slug, item["out_root"], item["movie_fallbacks"],
-                reason=item.get("wait_reason") or "provider_gate",
-            )
+        if item is None:
+            raise
+        log(f"Quellen-Wiederholung für «{slug}» fehlgeschlagen: {exc}", "warn")
+        reason = (
+            "provider_gate" if provider_state == COOLDOWN and item.get("wait_reason") == "provider_gate"
+            else "retry_interrupted"
+        )
+        _defer_provider_episode(
+            item["movie"], slug, item["out_root"], item["movie_fallbacks"], reason=reason,
+        )
         return True
     finally:
-        if slug:
+        if item is not None:
             with state.queue_claim_lock:
-                state.preparing_queue_slugs.discard(slug)
-            broadcast({"type": "queue_update", "queue": build_queue_payload()})
+                state.preparing_queue_slugs.discard(item["slug"])
         state.queue_prepare_lock.release()
+        if item is not None:
+            broadcast({"type": "queue_update", "queue": build_queue_payload()})
 
 
 def _provider_retry_worker() -> None:
-    next_fallback_retry = time.monotonic() + appconfig.SERIES_FALLBACK_RETRY_SECONDS
+    next_fallback_retry = time.monotonic()
     try:
         while True:
             try:
@@ -808,8 +813,9 @@ def _provider_retry_worker() -> None:
                 if status["state"] == HEALTHY:
                     if due:
                         _resume_waiting_provider_jobs()
-                        continue
-                    state.provider_retry_wake_event.wait(min(30, max(1.0, due_delay)))
+                    # Yield after each retry, including when a foreground job
+                    # owns the preparation slot.
+                    state.provider_retry_wake_event.wait(2 if due else min(30, max(1.0, due_delay)))
                     state.provider_retry_wake_event.clear()
                     continue
 
@@ -865,21 +871,6 @@ def _ensure_provider_retry_worker() -> None:
     threading.Thread(target=_provider_retry_worker, daemon=True).start()
 
 
-SOURCE_RETRY_BASE_SECONDS = 5 * 60
-SOURCE_RETRY_MAX_SECONDS = 6 * 60 * 60
-SOURCE_RETRY_FAST_ATTEMPTS = 10
-SOURCE_RETRY_LONG_SECONDS = 24 * 60 * 60
-
-
-def _source_retry_delay(attempt: int) -> int:
-    if attempt > SOURCE_RETRY_FAST_ATTEMPTS:
-        return SOURCE_RETRY_LONG_SECONDS
-    return min(
-        SOURCE_RETRY_MAX_SECONDS,
-        SOURCE_RETRY_BASE_SECONDS * (2 ** min(max(0, attempt - 1), 7)),
-    )
-
-
 def _defer_provider_episode(
     movie: FilmpalastMovie,
     slug: str,
@@ -887,67 +878,90 @@ def _defer_provider_episode(
     movie_fallbacks: Optional[Dict[str, List[FilmpalastMovie]]] = None,
     *,
     reason: str = "provider_gate",
+    sources=(),
 ) -> bool:
     """Behält eine Episode bei temporären Provider-/Quellenproblemen offen."""
+    exhausted = False
     with state.queue_claim_lock:
         if slug not in state.picked or slug not in state.counted_queue_slugs:
             return False
         logical = _queue_job_for_slug(slug) or {}
+        now = time.time()
         source_retry_count = int(logical.get("source_retry_count") or 0)
-        if reason == "language_unavailable":
-            next_retry_at = time.time() + 15 * 60
+        started_at = float(logical.get("source_retry_started_at") or 0)
+        fingerprints = set(logical.get("source_retry_fingerprints") or ())
+        fingerprints.update(episode_source_fingerprints(sources))
+        if reason in {"source_unavailable", "language_unavailable"}:
+            language_wait = reason == "language_unavailable"
+            source_retry_count, started_at, next_retry_at, exhausted = source_retry_after_failure(
+                logical, now, minimum_delay=15 * 60 if language_wait else 0,
+            )
             language = str(logical.get("content_language") or "").upper()
-            error = f"Wartet auf passende Stream-Sprache ({language})"
-        elif reason == "source_unavailable":
-            source_retry_count += 1
-            retry_delay = _source_retry_delay(source_retry_count)
-            next_retry_at = time.time() + retry_delay
-            error = (
-                "Noch keine nutzbare Quelle verfügbar · Langzeitprüfung aktiv"
-                if source_retry_count > SOURCE_RETRY_FAST_ATTEMPTS
-                else "Noch keine nutzbare Quelle verfügbar"
+            error = (f"Wartet auf passende Stream-Sprache ({language})" if language_wait
+                     else "Noch keine nutzbare Quelle verfügbar")
+        elif reason == "retry_interrupted":
+            next_retry_at = now + SOURCE_RETRY_BASE_SECONDS
+            error = "Quellenprüfung unterbrochen"
+        else:
+            next_probe_at = float(state.provider_health.next_probe_at("serienstream") or 0)
+            next_retry_at = min(max(now, next_probe_at), now + appconfig.SERIES_FALLBACK_RETRY_SECONDS)
+            error = "Provider vorübergehend pausiert"
+        retry = {
+            "source_retry_count": source_retry_count,
+            "source_retry_started_at": started_at,
+            "source_retry_fingerprints": sorted(fingerprints)[:256],
+        }
+        if exhausted:
+            _update_queue_job(
+                slug, persist=False, wait_reason="source_exhausted", next_retry_at=0.0,
+                **retry,
             )
         else:
-            next_retry_at = max(
-                time.time(),
-                float(state.provider_health.next_probe_at("serienstream") or 0),
-            )
-            error = "Provider vorübergehend pausiert"
-        # A source-less episode is intentionally moved behind currently
-        # actionable work. Repeated failures therefore rotate fairly instead
-        # of pinning the front of a very large logical queue.
-        if reason in {"source_unavailable", "language_unavailable"}:
-            state.provider_waiting_jobs.pop(slug, None)
-        state.provider_waiting_jobs[slug] = {
-            "movie": movie,
-            "slug": slug,
-            "out_root": Path(out_root),
-            "movie_fallbacks": movie_fallbacks,
-            "wait_reason": reason,
-            "next_retry_at": next_retry_at,
-        }
-        _update_queue_job(
-            slug,
-            persist=False,
-            status="waiting_provider",
-            source_retry_count=source_retry_count,
-            next_retry_at=next_retry_at,
-            wait_reason=reason,
-            error=error,
-            progress=0.0,
-            downloaded_bytes=0,
-            total_bytes=0,
-            speed_bps=0.0,
-            eta_seconds=0,
+            _park_episode_retry(movie, slug, out_root, movie_fallbacks, reason, next_retry_at, error, retry)
+    if exhausted:
+        on_job_done(
+            False, "Keine nutzbare Quelle gefunden", movie.title, Path(""), slug=slug,
+            job_id=str(logical.get("job_id") or ""), attempt_id=str(logical.get("attempt_id") or ""),
         )
-        if reason in {"source_unavailable", "language_unavailable"}:
-            job_id = state.queue_job_by_slug.get(slug)
-            if job_id and hasattr(state.queue_jobs, "move_to_end"):
-                state.queue_jobs.move_to_end(job_id)
+        return True
     _persist_queue_state()
     broadcast({"type": "queue_update", "queue": build_queue_payload()})
     _ensure_provider_retry_worker()
     return True
+
+
+def _park_episode_retry(movie, slug, out_root, movie_fallbacks, reason, next_retry_at, error, retry):
+    # A source-less episode is intentionally moved behind currently
+    # actionable work. Repeated failures therefore rotate fairly instead
+    # of pinning the front of a very large logical queue.
+    if reason in {"source_unavailable", "language_unavailable"}:
+        state.provider_waiting_jobs.pop(slug, None)
+    state.provider_waiting_jobs[slug] = {
+        "movie": movie,
+        "slug": slug,
+        "out_root": Path(out_root),
+        "movie_fallbacks": movie_fallbacks,
+        "wait_reason": reason,
+        "next_retry_at": next_retry_at,
+    }
+    _update_queue_job(
+        slug,
+        persist=False,
+        status="waiting_provider",
+        next_retry_at=next_retry_at,
+        wait_reason=reason,
+        error=error,
+        progress=0.0,
+        downloaded_bytes=0,
+        total_bytes=0,
+        speed_bps=0.0,
+        eta_seconds=0,
+        **retry,
+    )
+    if reason in {"source_unavailable", "language_unavailable"}:
+        job_id = state.queue_job_by_slug.get(slug)
+        if job_id and hasattr(state.queue_jobs, "move_to_end"):
+            state.queue_jobs.move_to_end(job_id)
 
 
 def _episode_fallback_aliases(movie_slug: str, title: str) -> tuple[str, ...]:
@@ -960,15 +974,15 @@ def _episode_fallback_aliases(movie_slug: str, title: str) -> tuple[str, ...]:
     values: List[str] = []
     parsed = parse_episode_slug(movie_slug)
     base_slug = parsed[0] if parsed else movie_slug
+    tmdb_id = tmdb_embed_series_id(base_slug)
     slug_title = _series_search_title(base_slug)
-    if slug_title:
+    if slug_title and not tmdb_id:
         values.append(slug_title)
 
-    tmdb_id = ""
     with state.watchlist_lock:
         entry = watchlist_lookup(base_slug)
         if entry:
-            tmdb_id = str(entry.get("tmdb_id") or "")
+            tmdb_id = str(entry.get("tmdb_id") or "") or tmdb_id
             values.append(str(entry.get("title") or ""))
             values.extend(str(value or "") for value in entry.get("aliases") or [])
     try:
@@ -1010,12 +1024,13 @@ def _fallback_get_series_unlocked(
     huhu_id = str(tmdb_id or "").strip() if provider == "huhu" else ""
     huhu_id = huhu_id if huhu_id.isascii() and huhu_id.isdecimal() else ""
     key = f"huhu:tmdb:{huhu_id}" if huhu_id else f"{provider}:{_norm_title(title)}"
+    error_key = "huhu:tmdb" if huhu_id else provider
     now = time.time()
     with state.fallback_series_cache_lock:
-        provider_error = state.fallback_provider_errors.get(provider)
+        provider_error = state.fallback_provider_errors.get(error_key)
         if provider_error and provider_error[0] > now:
             return None
-        state.fallback_provider_errors.pop(provider, None)
+        state.fallback_provider_errors.pop(error_key, None)
         cached = state.fallback_series_cache.get(key)
         if cached and cached[0] > now:
             return cached[1]
@@ -1054,13 +1069,13 @@ def _fallback_get_series_unlocked(
         # Nur eine kurze providerweite Sperre verhindert, dass derselbe Fehler
         # fuer jeden Alias und jede Episode sofort erneut ausgelöst wird.
         with state.fallback_series_cache_lock:
-            state.fallback_provider_errors[provider] = (
+            state.fallback_provider_errors[error_key] = (
                 now + appconfig.SERIES_PROVIDER_TRANSIENT_ERROR_TTL_SECONDS,
                 str(exc),
             )
         return None
     with state.fallback_series_cache_lock:
-        state.fallback_provider_errors.pop(provider, None)
+        state.fallback_provider_errors.pop(error_key, None)
     if provider in {"flixitv", "kinoking", "movie2k", "hdfilme_family"} and series and _norm_title(series.title) != _norm_title(title):
         return None
     if provider == "aniworld" and series and _norm_title(title) not in {
@@ -1097,12 +1112,7 @@ def find_episode_fallbacks(
     raise_on_error: bool = False,
     content_languages=None,
 ) -> List[FilmpalastMovie]:
-    """Lädt dieselbe Episode bei allen passenden Fallback-Katalogen.
-
-    ``limit=1`` startet den ersten exakten Treffer sofort. Weitere Kataloge
-    werden erst bei einem Laufzeitfehler dieses Treffers nachgeladen; so hält
-    ein langsamer oder gesperrter späterer Anbieter den Download nicht auf.
-    """
+    """Find exact episode matches, loading only as many sources as requested."""
     movies: List[FilmpalastMovie] = []
     seen_urls: set[str] = set()
     search_titles: List[str] = []
@@ -1128,6 +1138,7 @@ def find_episode_fallbacks(
         watch_entry = watchlist_lookup(source_base_slug)
         if watch_entry and not tmdb_id:
             tmdb_id = str(watch_entry.get("tmdb_id") or "").strip()
+    huhu_id = tmdb_id or (tmdb_embed_series_id(source_base_slug) if parsed_source else "")
     if content_languages is None:
         required = _queue_requested_language(source_slug) if source_slug else ""
         content_languages = [required] if required else subscription_content_languages(
@@ -1142,9 +1153,13 @@ def find_episode_fallbacks(
     for provider in fallback_providers:
         if provider == source_provider or provider in skipped_providers:
             continue
+        lookup_id = huhu_id if provider == "huhu" else tmdb_id
+        if provider == "huhu" and not lookup_id:
+            reference = state.series_cache.get(source_base_slug)
+            lookup_id = huhu_series_tmdb_id(title, getattr(reference, "year", ""), get_tmdb_series, _norm_title)
         series = None
         for search_title in search_titles:
-            series = _fallback_get_series(provider, search_title, tmdb_id=tmdb_id)
+            series = _fallback_get_series(provider, search_title, tmdb_id=lookup_id)
             if series:
                 break
         if not series:
@@ -1222,9 +1237,8 @@ _SERVICE_EXPORTS = (
     "_ensure_provider_retry_worker",
     "SOURCE_RETRY_BASE_SECONDS",
     "SOURCE_RETRY_MAX_SECONDS",
-    "SOURCE_RETRY_FAST_ATTEMPTS",
-    "SOURCE_RETRY_LONG_SECONDS",
-    "_source_retry_delay",
+    "SOURCE_RETRY_BUDGET_SECONDS",
+    "SOURCE_RETRY_MIN_ATTEMPTS",
     "_defer_provider_episode",
     "_episode_fallback_aliases",
     "_fallback_get_series",

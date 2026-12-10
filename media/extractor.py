@@ -834,7 +834,10 @@ def extract_doodstream_url(
 
     m = re.search(r"\$\.get\('(/pass_md5/[^']+)'", html)
     if not m:
-        _log("DoodStream: kein pass_md5-Aufruf gefunden.")
+        if re.search(r"<title>\s*File not found\s*\|\s*DoodStream\s*</title>", html, re.IGNORECASE):
+            _log("DoodStream: Datei beim Hoster nicht gefunden.")
+        else:
+            _log("DoodStream: kein pass_md5-Aufruf gefunden.")
         return None
     pass_path = m.group(1)
     parsed = urlparse(embed_url)

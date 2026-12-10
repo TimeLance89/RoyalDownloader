@@ -42,6 +42,12 @@ const baselineRef = process.env.ROYAL_CSS_BASELINE || "7d93908";
         // for everything outside this narrowly scoped catalog section.
         const catalog = readFileSync(resolve(root, "web/styles/catalog.css"), "utf8");
         await page.addStyleTag({ content: catalog.split("/* Series subscriptions belong")[1].split("/* End series subscription presentation. */")[0].replace(/^.*?\*\//s, "") });
+
+        // The personal rail's intentional layout is covered by home-spotlight-browser.
+        const personalLayout = catalog.split("/* Personal recommendations layout. */")[1]
+          ?.split("/* End personal recommendations layout. */")[0];
+        assert.ok(personalLayout, "Missing scoped personal recommendations layout");
+        await page.addStyleTag({ content: personalLayout });
       }
       // Intentional state bug fix, not a new visual baseline: legacy mobile CSS
       // paints the CLOSED menu's hidden scrim over the whole page. Compare the

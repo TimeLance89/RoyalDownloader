@@ -8,6 +8,10 @@ ARG DEBIAN_CHROMIUM_SECURITY_FLOOR="151.0.7922.169-1~deb12u1"
 ARG DEBIAN_PERL_SECURITY_FLOOR="5.36.0-7+deb12u4"
 ARG DEBIAN_OPENSSL_SECURITY_FLOOR="3.0.22-1~deb12u2"
 ARG DEBIAN_APT_SECURITY_FLOOR="2.6.2"
+ARG DEBIAN_PAM_SECURITY_FLOOR="1.5.2-6+deb12u3"
+ARG DEBIAN_ZSTD_SECURITY_FLOOR="1.5.4+dfsg2-5+deb12u1"
+ARG DEBIAN_GLIBC_SECURITY_FLOOR="2.36-9+deb12u15"
+ARG DEBIAN_ZLIB_SECURITY_FLOOR="1:1.2.13.dfsg-1+deb12u1"
 
 # System dependencies:
 #  - Chrome/Chromium:  real browser for CDP-assisted extraction and verification.
@@ -32,6 +36,14 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends \
         apt \
         libapt-pkg6.0 \
+        libc-bin \
+        libc6 \
+        zlib1g \
+        libpam0g \
+        libpam-modules \
+        libpam-modules-bin \
+        libpam-runtime \
+        libzstd1 \
         tini \
         xvfb \
         ffmpeg \
@@ -47,6 +59,20 @@ RUN set -eux; \
         installed_version="$(dpkg-query -W -f='${Version}' "${package}")"; \
         dpkg --compare-versions "${installed_version}" ge "${DEBIAN_APT_SECURITY_FLOOR}"; \
     done; \
+    # Enforce the Bookworm security updates for glibc and zlib.
+    for package in libc-bin libc6; do \
+        installed_version="$(dpkg-query -W -f='${Version}' "${package}")"; \
+        dpkg --compare-versions "${installed_version}" ge "${DEBIAN_GLIBC_SECURITY_FLOOR}"; \
+    done; \
+    zlib_version="$(dpkg-query -W -f='${Version}' zlib1g)"; \
+    dpkg --compare-versions "${zlib_version}" ge "${DEBIAN_ZLIB_SECURITY_FLOOR}"; \
+    # Reject stale PAM and Zstandard packages inherited from the base image.
+    for package in libpam0g libpam-modules libpam-modules-bin libpam-runtime; do \
+        installed_version="$(dpkg-query -W -f='${Version}' "${package}")"; \
+        dpkg --compare-versions "${installed_version}" ge "${DEBIAN_PAM_SECURITY_FLOOR}"; \
+    done; \
+    zstd_version="$(dpkg-query -W -f='${Version}' libzstd1)"; \
+    dpkg --compare-versions "${zstd_version}" ge "${DEBIAN_ZSTD_SECURITY_FLOOR}"; \
     # Explicitly upgrade inherited OpenSSL packages and reject unfixed mirrors.
     # Debian bookworm's CVE-2026-84782 fix ships in deb12u2.
     for package in openssl libssl3; do \
