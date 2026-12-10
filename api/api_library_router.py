@@ -38,6 +38,7 @@ from features.movie_subscription_policy import (
     select_upgrade_quality,
 )
 from core.network_guard import is_public_http_url
+from features.movie_probes import MovieProbeIncomplete
 from providers.models import (
     FilmpalastMovie,
     FilmpalastSeries,
@@ -413,6 +414,7 @@ def movie_subscriptions_payload() -> dict:
             entry["target_quality"] = normalize_movie_quality(entry.get("target_quality"))
             entry["target_quality_label"] = MOVIE_QUALITY_LABELS[entry["target_quality"]]
             entry["queued"] = bool(entry.get("pending_slug") in state.picked)
+            entry["queued_initial_download"] = entry["queued"] and bool(entry.get("pending_initial_download"))
             if entry.get("watched_deleted"):
                 entry["status"] = "watched_deleted"
             elif entry["queued"]:
@@ -421,6 +423,8 @@ def movie_subscriptions_payload() -> dict:
                 entry["status"] = "failed"
             elif entry.get("upgrade_available_rank"):
                 entry["status"] = "upgrade"
+            elif entry.get("acquisition_status"):
+                entry["status"] = entry["acquisition_status"]
             else:
                 entry["status"] = "current"
             items.append(entry)
@@ -487,7 +491,7 @@ def _prepare_movie_subscription_upgrade(
 
 
 def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
-    """Prüft Gesehen-Regeln und reiht ausschließlich echte Upgrades ein."""
+    """Prüft Film-Abos auf Erstdownloads, Upgrades und Gesehen-Regeln."""
     if not state.movie_subscription_check_lock.acquire(blocking=False):
         return 0
     try:
@@ -547,7 +551,7 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
                 with state.movie_subscriptions_lock:
                     entry["cleanup_last_error"] = ""
 
-            if entry.get("watched_deleted") or not entry.get("upgrade_enabled", True):
+            if entry.get("watched_deleted"):
                 continue
             if jf_item and int(jf_item.get("quality_rank") or 0) <= 0:
                 with state.movie_subscriptions_lock:
@@ -557,6 +561,11 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
                 jf_item or entry.get("existing_path") or entry.get("last_upgraded")
                 or int(entry.get("current_quality_rank") or 0) > 0
             )
+            with state.movie_subscriptions_lock:
+                if has_existing_movie:
+                    entry.pop("acquisition_status", None)
+            if has_existing_movie and not entry.get("upgrade_enabled", True):
+                continue
             action = "Qualitäts-Upgrade" if has_existing_movie else "Erstdownload"
             allowed, reason = automatic_movie_upgrade_decision(
                 state, initial_download=not has_existing_movie,
@@ -571,6 +580,16 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
             try:
                 sources = _movie_subscription_sources(entry)
                 primary, fallbacks, rank, label = _prepare_movie_subscription_upgrade(entry, sources)
+                if not primary and not has_existing_movie and normalize_movie_quality(entry.get("target_quality")) == MOVIE_QUALITY_DEFAULT:
+                    playable = [source for source in sources if any(hoster.url for hoster in source.hosters)]
+                    if playable:
+                        primary, *fallbacks = playable
+            except (LookupError, MovieProbeIncomplete) as exc:
+                with state.movie_subscriptions_lock:
+                    entry["last_error"] = str(exc)[:240] if has_existing_movie else ""
+                    if not has_existing_movie:
+                        entry["acquisition_status"] = "waiting_source"
+                continue
             except Exception as exc:
                 with state.movie_subscriptions_lock:
                     entry["last_error"] = str(exc)[:240]
@@ -580,12 +599,17 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
                 entry["upgrade_available_quality"] = label
                 if not primary:
                     entry["last_error"] = ""
+                    if not has_existing_movie:
+                        entry["acquisition_status"] = "waiting_source"
                     continue
                 if not state.automation.get("auto_download") or not is_within_download_window():
                     entry["last_error"] = ""
+                    if not has_existing_movie:
+                        entry["acquisition_status"] = "waiting_window"
                     continue
                 slug = str(entry.get("source_slug") or entry.get("key") or "")
                 entry["pending_slug"] = slug
+                entry["pending_initial_download"] = not has_existing_movie
                 entry["last_error"] = ""
             state.fp_movies[slug] = primary
             with state.queue_lifecycle_lock, state.queue_claim_lock:
@@ -595,6 +619,7 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
             if not _persist_new_queue_claims({slug}):
                 with state.movie_subscriptions_lock:
                     entry["pending_slug"] = ""
+                    entry.pop("pending_initial_download", None)
                     entry["last_error"] = "Queue-Zustand konnte nicht gespeichert werden"
                 continue
             accepted = _enqueue_automatic_downloads(
@@ -607,6 +632,7 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
                     state.picked.discard(slug)
                 with state.movie_subscriptions_lock:
                     entry["pending_slug"] = ""
+                    entry.pop("pending_initial_download", None)
                     entry["last_error"] = f"{action} konnte nicht eingereiht werden"
             else:
                 log(

@@ -67,6 +67,8 @@ export function createMovieSubscriptionView(root, { model, subscriptionMonogram,
       signalLabel.textContent = {
         queued: "In Queue",
         failed: "Fehler",
+        waiting_source: "Wartet",
+        waiting_window: "Quelle gefunden",
         upgrade: "Upgrade",
         watched_deleted: "Erledigt",
       }[entry.status] || "Aktuell";

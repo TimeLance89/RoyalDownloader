@@ -17,7 +17,7 @@ export function createHomeCache(data, getMovieMetadata, storage) {
         || !cached.home
       ) return false;
       const keys = [
-        "newMovies", "topMovies", "trendingSeries", "newSeries",
+        "newMovies", "topMovies", "trendingSeries", "newSeries", "latestSeries",
         "discoveryMovies", "discoverySeries",
       ];
       if (!keys.some((key) => Array.isArray(cached.home[key]) && cached.home[key].length)) return false;
@@ -58,6 +58,7 @@ export function createHomeCache(data, getMovieMetadata, storage) {
           cinemaUpdatedAt: data.cinemaUpdatedAt,
           trendingSeries: data.trendingSeries,
           newSeries: data.newSeries,
+          latestSeries: data.latestSeries,
           discoveryMovies: data.discoveryMovies,
           discoverySeries: data.discoverySeries,
         },

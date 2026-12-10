@@ -107,3 +107,51 @@ def test_acquisitions_keep_automation_source_and_storage_guards(acquisition, mon
     assert not state.picked
     if restriction == 'disk':
         assert calls == []
+
+
+def test_missing_movie_is_rechecked_and_downloaded_once_with_upgrades_disabled(acquisition, monkeypatch):
+    state, calls, queued, _ = acquisition
+    entry = _entry()
+    entry["upgrade_enabled"] = False
+    state.movie_subscriptions = [entry]
+    resolve = library._movie_subscription_sources
+
+    def unavailable(item):
+        calls.append(item["key"])
+        raise LookupError("Noch keine Filmquelle")
+
+    monkeypatch.setattr(library, "_movie_subscription_sources", unavailable)
+    quality._ORIGINAL_CHECK_MOVIE_SUBSCRIPTIONS()
+    assert entry["acquisition_status"] == "waiting_source"
+    assert entry["last_error"] == ""
+    assert queued == []
+
+    monkeypatch.setattr(library, "_movie_subscription_sources", resolve)
+    quality._ORIGINAL_CHECK_MOVIE_SUBSCRIPTIONS()
+    quality._ORIGINAL_CHECK_MOVIE_SUBSCRIPTIONS()
+    assert calls == ["missing", "missing"]
+    assert queued == ["missing"]
+    assert entry["pending_initial_download"] is True
+
+
+def test_first_download_receipt_is_persisted_and_sent(acquisition, monkeypatch, tmp_path):
+    from application_services import download_queue
+
+    state, _, _, _ = acquisition
+    entry = _entry(pending_slug="missing", pending_initial_download=True)
+    state.movie_subscriptions = [entry]
+    events = []
+    persisted = []
+    monkeypatch.setattr(download_queue, "state", state)
+    monkeypatch.setattr(download_queue, "_persist_movie_subscriptions_background",
+                        lambda: persisted.append(entry.copy()))
+    monkeypatch.setattr(download_queue, "movie_subscriptions_payload",
+                        lambda: {"movie_subscriptions": [entry.copy()]})
+    monkeypatch.setattr(download_queue, "broadcast", events.append)
+
+    download_queue._movie_subscription_download_finished("missing", tmp_path / "movie.mp4", "1080p")
+
+    assert entry["first_downloaded_at"] > 0
+    assert entry["pending_slug"] == ""
+    assert persisted[0]["first_downloaded_at"] == entry["first_downloaded_at"]
+    assert events[0]["movie_subscriptions"][0]["first_downloaded_at"] == entry["first_downloaded_at"]

@@ -106,7 +106,12 @@ export function mountApplication({ state, downloadsDomain, coreDomain, discovery
       movieSubscriptions: subscriptionsDomain.movieSubscriptions,
       movieSubscriptionView: subscriptionsDomain.movieSubscriptionView,
       movieSubscriptionRules: subscriptionsDomain.movieSubscriptionRules,
-      onMovieSubscriptions: (snapshot, previous) => { if (snapshot.items !== previous?.items) discoveryDomain.movieActions.presentMovieSubscriptions(); },
+      onMovieSubscriptions: (snapshot, previous) => {
+        if (snapshot.items !== previous?.items) {
+          discoveryDomain.movieActions.presentMovieSubscriptions();
+          subscriptionsDomain.notifications.refresh();
+        }
+      },
       onSubscriptions: (snapshot, previous) => subscriptionsDomain.actions.presentWatchlist(snapshot, previous)
     },
     settings: {

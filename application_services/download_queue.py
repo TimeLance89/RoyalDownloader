@@ -68,9 +68,17 @@ def _movie_subscription_download_finished(
         subscription["upgrade_available_rank"] = 0
         subscription["upgrade_available_quality"] = ""
         subscription["last_upgraded"] = time.time()
+        initial_download = subscription.pop("pending_initial_download", False)
+        if initial_download:
+            subscription["first_downloaded_at"] = subscription["last_upgraded"]
+        subscription.pop("acquisition_status", None)
         old_media_path = str(subscription.get("existing_path") or "")
         changed = True
         _persist_movie_subscriptions_background()
+
+    if initial_download:
+        broadcast({"type": "movie_subscriptions_update", **movie_subscriptions_payload()})
+        return
 
     # DownloadJob hat die neue Datei bereits atomar committed. Bei abweichender
     # Container-Endung bleibt die alte Datei daneben liegen; nur dann bereinigen.
@@ -114,6 +122,7 @@ def _movie_subscription_download_failed(movie_slug: str, message: str) -> None:
             if entry.get("pending_slug") != movie_slug:
                 continue
             entry["pending_slug"] = ""
+            entry.pop("pending_initial_download", None)
             entry["last_error"] = "" if message == "Abgebrochen" else str(message)[:240]
             entry["last_checked"] = time.time()
             changed = True

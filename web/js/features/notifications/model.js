@@ -98,6 +98,7 @@ export function inboxDownloadDetail(entry) {
   const language = audio === "confirmed" ? "Deutsch bestätigt"
     : audio === "unclear" ? "Sprachprüfung unklar"
       : audio === "unavailable" ? "Sprachprüfung nicht verfügbar" : "";
-  return [`Zuletzt geladen: ${downloadedEpisodeLabel(entry) || "Folge"}`, when, language]
+  const label = entry.movie ? "Film heruntergeladen" : `Zuletzt geladen: ${downloadedEpisodeLabel(entry) || "Folge"}`;
+  return [label, when, language]
     .filter(Boolean).join(" · ");
 }

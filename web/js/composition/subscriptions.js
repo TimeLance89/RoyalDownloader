@@ -53,10 +53,24 @@ export function composeSubscriptions({ movieSubscriptions, movieSubscriptionRule
   notifications: createNotifications(document.querySelector(".bell-wrap"), {
         getUser: () => getProfile().auth.get().user,
         beforeOpen: () => getCore().actions.closeNavigationMenus(),
-        getSnapshot: subscriptions.get,
+        getSnapshot: () => {
+          const snapshot = subscriptions.get();
+          const owner = String(getProfile().auth.get().user?.id || "");
+          const receipts = movieSubscriptions.get().items
+            .filter(entry => owner && String(entry.requested_by_user_id || "") === owner && entry.first_downloaded_at)
+            .map(entry => ({
+              title: entry.title, backdrop_url: entry.cover_url, movie: entry,
+              base_slug: `movie:${entry.key}`, downloaded_count: 1,
+              last_downloaded_episode: { downloaded_at: entry.first_downloaded_at },
+            }));
+          return { ...snapshot, items: [...snapshot.items, ...receipts] };
+        },
         getSnapshotVersion: () => subscriptions.revision,
         check: subscriptions.check, onSnapshot: subscriptions.accept,
-        openEntry: slug => services.actions.openWatchlistEntry(slug), openLibrary: () => getCore().actions.switchTab("bibliothek"),
+        openEntry: (slug, movie) => movie
+          ? getDiscovery().movieActions.selectFpRow(movie.source_slug || movie.key, movie)
+          : services.actions.openWatchlistEntry(slug),
+        openLibrary: () => getCore().actions.switchTab("bibliothek"),
         coverUrl: url => artworkUrls.coverUrl(url), subscriptionMonogram, libraryCheckedLabel,
       })
   };

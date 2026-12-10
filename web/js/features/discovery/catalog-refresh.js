@@ -61,15 +61,16 @@ export function createCatalogRefresh({
     if (!seriesScope?.active) return;
     const owner = seriesScope;
     const requestSeq = seriesState.browseRequestSeq;
+    const mode = seriesState.browseMode;
     const paging = () => seriesState.waitingForNextPage || seriesState.partialPageCount;
     const current = () => owner.active && requestSeq === seriesState.browseRequestSeq
-      && seriesState.browseMode === "discover" && seriesState.page <= 1 && !paging();
+      && seriesState.browseMode === mode && seriesState.page <= 1 && !paging();
     const stillFresh = Date.now() - seriesState.lastCatalogRefreshAt < CATALOG_REFRESH_INTERVAL_MS;
     if (
       stillFresh || seriesCatalogRefreshPromise || seriesState.loadingBrowse || paging()
-      || seriesState.browseMode !== "discover"
+      || !["new", "discover"].includes(mode)
     ) return;
-    seriesCatalogRefreshPromise = client.get("/api/series?mode=discover&page=1", { signal: owner.signal })
+    seriesCatalogRefreshPromise = client.get(`/api/series?mode=${mode}&page=1`, { signal: owner.signal })
       .then(async (data) => {
         if (!current()) return;
         // Wie im Filmkatalog bleibt die sichtbare Seite stehen, bis die Poster
