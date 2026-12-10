@@ -1037,6 +1037,7 @@
   -webkit-text-stroke-color: #777b82;
 }
 
+/* Personal recommendations layout. */
 #tab-home .home-rail-spotlight:has(> .home-track:empty) {
   display: none;
 }
@@ -1052,6 +1053,7 @@
     min-width: 0;
   }
 }
+/* End personal recommendations layout. */
 
 @media (min-width: 1100px) {
   #tab-home .home-track.is-spotlight-track {

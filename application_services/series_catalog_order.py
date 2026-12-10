@@ -1,4 +1,4 @@
-"""Pure identity claiming and stable interleaving for series catalog entries."""
+"""Identity matching and stable ordering for series catalog entries."""
 
 from providers.models import FilmpalastSeriesResult
 
@@ -46,3 +46,30 @@ def interleave_lists(
             seen.add(key)
             merged.append(result)
     return merged
+
+
+def result_identity(
+    result: FilmpalastSeriesResult,
+    provider: str,
+    years_by_title: dict[str, set[str]],
+    title_key: str,
+) -> tuple:
+    if not title_key:
+        return ("source", provider, str(result.base_slug or result.sample_slug or result.sample_url))
+    year = str(result.year or "").strip()
+    known_years = years_by_title.get(title_key, set())
+    if not year and len(known_years) == 1:
+        year = next(iter(known_years))
+    return ("series", title_key, year)
+
+
+def search_rank(result: FilmpalastSeriesResult, wanted: str, title_key: str, display_title: str) -> tuple:
+    exact = title_key == wanted
+    return (
+        not exact,
+        not result.year,
+        -int(result.year) if exact and result.year.isdecimal() else 0,
+        wanted not in title_key,
+        abs(len(title_key) - len(wanted)),
+        display_title.casefold(),
+    )

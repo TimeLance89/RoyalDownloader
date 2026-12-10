@@ -149,19 +149,9 @@ class SeriesCatalogColdLoadLimit(RuntimeError):
     """Verhindert teure Sprünge über viele noch ungecachte Serienseiten."""
 
 
-def _series_result_identity(
-    result: FilmpalastSeriesResult,
-    provider: str,
-    years_by_title: Dict[str, set[str]],
-) -> tuple:
+def _series_result_identity(result: FilmpalastSeriesResult, provider: str, years_by_title: Dict[str, set[str]]) -> tuple:
     title_key = _norm_title(strip_source_suffix(result.title))
-    if not title_key:
-        return ("source", provider, str(result.base_slug or result.sample_slug or result.sample_url))
-    year = str(result.year or "").strip()
-    known_years = years_by_title.get(title_key, set())
-    if not year and len(known_years) == 1:
-        year = next(iter(known_years))
-    return ("series", title_key, year)
+    return series_catalog_order.result_identity(result, provider, years_by_title, title_key)
 
 
 _claim_series_identity = series_catalog_order.claim_identity
@@ -607,13 +597,8 @@ def series_search_catalog(query: str) -> dict:
         priority,
     )
     wanted = _norm_title(query)
-    entries.sort(key=lambda entry: (
-        _norm_title(entry.result.title) != wanted,
-        not entry.result.year,
-        -int(entry.result.year) if _norm_title(entry.result.title) == wanted and entry.result.year.isdecimal() else 0,
-        wanted not in _norm_title(entry.result.title),
-        abs(len(_norm_title(entry.result.title)) - len(wanted)),
-        strip_source_suffix(entry.result.title).casefold(),
+    entries.sort(key=lambda entry: series_catalog_order.search_rank(
+        entry.result, wanted, _norm_title(entry.result.title), strip_source_suffix(entry.result.title),
     ))
     return {
         "entries": entries,
