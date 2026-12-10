@@ -4,6 +4,7 @@ import { createHomeCatalog } from "../web/js/features/home/catalog.js";
 import { createMoodModel } from "../web/js/features/mood/model.js";
 import { MOOD_GENRE_COMPASS } from "../web/js/features/mood/config.js";
 import { createRailRenderer } from "../web/js/features/home/rail-renderer.js";
+import { HOME_SPOTLIGHT_SLOTS } from "../web/js/features/home/layout-model.js";
 import { carouselPosition, carouselPhase, carouselWrap } from "../web/js/shared/components/carousel-geometry.js";
 import { createHomeData } from "../web/js/features/home/data.js";
 import { createCatalogArtwork } from "../web/js/features/discovery/artwork.js";
@@ -641,15 +642,15 @@ test("home cards and hero fall back to available posters when wallpapers are mis
 test("personal spotlight requires landscapes while retaining hydration and ranking", () => {
   assert.match(homeLayoutEditor, /id: "personal"[^\n]*layout: "spotlight"/);
   assert.match(homeLayoutEditor, /id: "personal"[^\n]*wallpaperOnly: true/);
-  assert.match(app, /homePersonalWallpaperEntries\(\)/);
-  assert.match(app, /function homePersonalWallpaperEntries\(\) \{[\s\S]*?return homePersonalArtworkCandidates\(\)/);
+  assert.match(app, /const landscapes = candidates\.filter\(\(\{ media \}\) => media\.backdrop_url\)/);
+  assert.match(app, /const personalSpotlight = landscapes\.length >= HOME_SPOTLIGHT_SLOTS/);
   assert.match(app, /personalVisible \? homePersonalArtworkCandidates\(\) : \[\]/);
   assert.match(app, /homeRailCardSignature\(entry, rank, variant, wallpaperOnly\)/);
 });
 
 test("explore accepts posters and preserves the explicit wallpaper-only rendering option", () => {
   assert.doesNotMatch(homeLayoutEditor, /id: "explore"[^\n]*wallpaperOnly: true/);
-  assert.match(app, /wallpaperOnly: Boolean\(definition\.wallpaperOnly\)/);
+  assert.match(app, /wallpaperOnly: Boolean\(definition\.wallpaperOnly && lanes\.personalSpotlight\)/);
   assert.match(app, /createHomeCard\(entry, rank, cycle === 1 && index < eagerCount, variant, \{ wallpaperOnly \}\)/);
   assert.match(app, /if \(wallpaperOnly\) media\.cover_url = ""/);
 });
@@ -804,7 +805,7 @@ test("home programme planner controls visibility, order, and fast artwork", () =
 
 test("home carousels loop naturally without duplicating the spotlight grid", () => {
   assert.match(homeRailRuntime, /loop && logicalCount > 1/);
-  assert.match(homeRows, /\{ loop: layout !== "spotlight" && !ranked \}/);
+  assert.match(homeRows, /\{ loop: layout === "rail" && !ranked \}/);
   assert.match(carousel, /HOME_RAIL_SCROLL_STEP_RATIO = 0\.68/);
   assert.match(carousel, /HOME_RAIL_WHEEL_FACTOR = 0\.78/);
   assert.match(carousel, /behavior: reducedMotion \? "auto" : "smooth"/);
@@ -853,7 +854,8 @@ test("home carousels loop naturally without duplicating the spotlight grid", () 
     mediaJellyfinStatus: context.mediaJellyfinStatus, getJellyfinStatus: () => undefined,
   });
   Object.assign(context, { reconcileHomeRail: renderer.reconcile, homeRailCardSignature: renderer.signature, syncHomeCardContent: renderer.sync });
-  vm.runInContext(homeRows.replace("export function", "function"), context);
+  context.HOME_SPOTLIGHT_SLOTS = HOME_SPOTLIGHT_SLOTS;
+  vm.runInContext(homeRows.replace(/^import .*;\n/gm, "").replace("export function", "function"), context);
   vm.runInContext("globalThis.renderHomeRail = createHomeRows(root, { isLoading: () => false, reconcileHomeRail, homeRailCardSignature, createHomeCard, syncHomeCardContent })", context);
   context.entries = Array.from({ length: 12 }, (_, index) => ({ index }));
 

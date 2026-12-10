@@ -208,6 +208,13 @@ test("queue wait copy explains source retries and long-term checks", () => {
     }, now),
     "Wartet auf Quelle · 9× geprüft · Versuch fällig",
   );
+  assert.equal(
+    queueWaitCopy({
+      job_status: "waiting_provider", wait_reason: "provider_gate",
+      next_probe_at: now + 900, next_retry_at: now + 90,
+    }, now),
+    "Provider vorübergehend pausiert · Nächster Test in ~15 Min. · Nächster Quellencheck in ~2 Min.",
+  );
   assert.equal(queueWaitCopy({ job_status: "queued" }, now), "");
 });
 

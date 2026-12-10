@@ -14,6 +14,7 @@ from application_services.runtime import (
 )
 from features.monster_series_extension import parse_monster_virtual_episode
 from features.subscription_languages import subscription_content_languages
+from providers.tmdb_embeds import tmdb_embed_series_id
 
 globals().update(import_backend_namespace())
 
@@ -148,19 +149,9 @@ class SeriesCatalogColdLoadLimit(RuntimeError):
     """Verhindert teure Sprünge über viele noch ungecachte Serienseiten."""
 
 
-def _series_result_identity(
-    result: FilmpalastSeriesResult,
-    provider: str,
-    years_by_title: Dict[str, set[str]],
-) -> tuple:
+def _series_result_identity(result: FilmpalastSeriesResult, provider: str, years_by_title: Dict[str, set[str]]) -> tuple:
     title_key = _norm_title(strip_source_suffix(result.title))
-    if not title_key:
-        return ("source", provider, str(result.base_slug or result.sample_slug or result.sample_url))
-    year = str(result.year or "").strip()
-    known_years = years_by_title.get(title_key, set())
-    if not year and len(known_years) == 1:
-        year = next(iter(known_years))
-    return ("series", title_key, year)
+    return series_catalog_order.result_identity(result, provider, years_by_title, title_key)
 
 
 _claim_series_identity = series_catalog_order.claim_identity
@@ -198,10 +189,9 @@ def _mix_series_provider_results(
             identity = _series_result_identity(result, provider, years_by_title)
             grouped.setdefault(identity, []).append((provider, result))
 
-    seen = claimed_identities if claimed_identities is not None else set()
     per_provider: Dict[str, List[_SeriesCatalogEntry]] = {provider: [] for provider in priority}
     for identity, matches in grouped.items():
-        if _claim_series_identity(identity, seen):
+        if claimed_identities is not None and _claim_series_identity(identity, claimed_identities):
             continue
         display_provider = matches[0][0]
         primary_provider, primary_result = min(matches, key=lambda match: source_rank[match[0]])
@@ -607,11 +597,8 @@ def series_search_catalog(query: str) -> dict:
         priority,
     )
     wanted = _norm_title(query)
-    entries.sort(key=lambda entry: (
-        _norm_title(entry.result.title) != wanted,
-        wanted not in _norm_title(entry.result.title),
-        abs(len(_norm_title(entry.result.title)) - len(wanted)),
-        strip_source_suffix(entry.result.title).casefold(),
+    entries.sort(key=lambda entry: series_catalog_order.search_rank(
+        entry.result, wanted, _norm_title(entry.result.title), strip_source_suffix(entry.result.title),
     ))
     return {
         "entries": entries,
@@ -691,6 +678,12 @@ def _episode_placeholder(slug: str, series_title: str = "") -> FilmpalastMovie:
     if not parsed:
         raise ValueError(f"Kein Episoden-Slug: {slug}")
     base_slug, season, episode = parsed
+    slug_title = _series_search_title(base_slug)
+    if not series_title:
+        logical = _queue_job_for_slug(slug) or {}
+        saved = strip_episode_suffix(str(logical.get("title") or ""))
+        if _norm_title(saved) != _norm_title(slug_title):
+            series_title = saved
     monster_virtual = parse_monster_virtual_episode(slug)
     if not series_title and monster_virtual is not None:
         series_title = monster_virtual[0].fallback_title
@@ -704,7 +697,12 @@ def _episode_placeholder(slug: str, series_title: str = "") -> FilmpalastMovie:
         if cached:
             series_title = cached.title
     if not series_title:
-        series_title = _series_search_title(base_slug).title() or "Unbekannte Serie"
+        tmdb_id = tmdb_embed_series_id(base_slug)
+        if tmdb_id:
+            metadata = get_tmdb_series("", tmdb_id) or {}
+            series_title = str(metadata.get("title") or metadata.get("original_title") or "")
+    if not series_title:
+        series_title = slug_title.title() or "Unbekannte Serie"
     return FilmpalastMovie(
         title=f"{series_title} S{season:02d}E{episode:02d}",
         url=slug,

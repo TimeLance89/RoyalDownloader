@@ -43,8 +43,12 @@ export function queueWaitCopy(job, nowSeconds = Date.now() / 1000) {
   }
 
   const nextProbe = Number(job?.next_probe_at) || Number(job?.next_retry_at);
+  const alternativeAt = Number(job?.next_retry_at);
+  const alternative = job?.wait_reason === "provider_gate" && alternativeAt < nextProbe
+    ? relativeRetryLabel(alternativeAt, nowSeconds, { noun: "Quellencheck" })
+    : "";
   const timing = relativeRetryLabel(nextProbe, nowSeconds, { noun: "Test" });
-  return ["Provider vorübergehend pausiert", timing || "Automatischer Test vorgemerkt"]
+  return ["Provider vorübergehend pausiert", timing || "Automatischer Test vorgemerkt", alternative]
     .filter(Boolean)
     .join(" · ");
 }

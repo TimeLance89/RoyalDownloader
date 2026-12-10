@@ -14,6 +14,20 @@ CANONICAL = "monster-2022"
 ED_GEIN = "monster-die-geschichte-von-ed-gein"
 
 
+def test_search_keeps_newest_exact_title_when_another_provider_omits_year(monkeypatch):
+    def result(slug, year=""):
+        return FilmpalastSeriesResult("Trinity", slug, slug, "", year=year)
+
+    sources = {
+        "serienstream": [result("serienstream:trinity")],
+        "huhu": [result("huhu:294607:trinity", "2026"), result("huhu:26533:trinity", "1998")],
+    }
+    monkeypatch.setattr(server, "provider_priority", lambda _: list(sources))
+    monkeypatch.setattr(server, "_search_series_for_provider", lambda provider, _: sources[provider])
+    entries = server.series_search_catalog("trinity")["entries"]
+    assert [entry.result.year for entry in entries] == ["2026", "1998", ""]
+
+
 @pytest.mark.parametrize(
     "query",
     [

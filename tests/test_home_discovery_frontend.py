@@ -41,9 +41,11 @@ def test_user_feed_not_cached_in_shared_catalog_or_mixed_after_user_switch():
 def test_personal_spotlight_uses_seven_landscapes_and_keeps_artwork_reservoir():
     lanes = (HOME / "lanes.js").read_text(encoding="utf-8")
     rows = (HOME / "rows.js").read_text(encoding="utf-8")
-    assert "return homePersonalArtworkCandidates()" in lanes
-    assert ".filter((entry) => Boolean(homeEntryMedia(entry).backdrop_url))" in lanes
-    assert 'entries.slice(0, 7)' in rows
+    layout = (HOME / "layout-model.js").read_text(encoding="utf-8")
+    assert "personalVisible ? homePersonalArtworkCandidates() : []" in lanes
+    assert "candidates.filter(({ media }) => media.backdrop_url)" in lanes
+    assert "HOME_SPOTLIGHT_SLOTS = 7" in layout
+    assert "entries.slice(0, HOME_SPOTLIGHT_SLOTS)" in rows
 
 
 def test_feedback_refreshes_discovery_and_discovery_is_not_in_download_queue():

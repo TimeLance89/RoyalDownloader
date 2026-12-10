@@ -44,6 +44,52 @@ const { fixture } = require("./performance-fixture.cjs");
           }
         }
         await f.page.screenshot({ path: resolve(output, `${engine}-${width}.png`) });
+        if (width === 3840) {
+          const mixed = await f.page.evaluate(() => {
+            const data = fixtureApp.home.homeData.get();
+            const matches = data.newMovies.slice(0, 7);
+            matches.forEach((movie, index) => {
+              movie.backdrop_url = index < 3 ? `/fixture-art.svg?wallpaper=${index}` : "";
+            });
+            data.newMovies.splice(0, data.newMovies.length, ...matches);
+            fixtureApp.home.actions.renderHome({ force: true });
+            const track = document.querySelector("#home-movies-track");
+            const cards = [...track.querySelectorAll(".home-card")];
+            const widths = cards.map(card => card.getBoundingClientRect().width);
+            return {
+              count: cards.length,
+              compact: track.classList.contains("is-personal-compact"),
+              equalWidths: widths.every(width => Math.abs(width - widths[0]) < 1),
+              lastRight: cards.at(-1)?.getBoundingClientRect().right,
+              trackRight: track.getBoundingClientRect().right,
+            };
+          });
+          assert.equal(mixed.count, 7);
+          assert.equal(mixed.compact, true);
+          assert.equal(mixed.equalWidths, true);
+          assert.ok(mixed.lastRight >= mixed.trackRight - 100, "compact cards fill the desktop row");
+          await track.scrollIntoViewIfNeeded();
+          await track.locator("img.is-poster-fallback").first().waitFor({ state: "visible" });
+          const sparse = await f.page.evaluate(() => {
+            const data = fixtureApp.home.homeData.get();
+            data.newMovies.splice(0, data.newMovies.length, {
+              slug: "single-wallpaper", title: "Single Wallpaper", genres: ["Drama"], rating: 8,
+              backdrop_url: "/fixture-art.svg", hosters: [],
+            });
+            fixtureApp.home.actions.renderHome({ force: true });
+            const track = document.querySelector("#home-movies-track");
+            return {
+              count: track.querySelectorAll(".home-card").length,
+              grid: track.classList.contains("is-spotlight-track"),
+              lead: track.querySelector(".is-spotlight-lead") !== null,
+              hidden: track.closest(".home-rail").getBoundingClientRect().height === 0,
+            };
+          });
+          assert.equal(sparse.count, 0, "the incomplete row is cleared");
+          assert.equal(sparse.grid, false);
+          assert.equal(sparse.lead, false);
+          assert.equal(sparse.hidden, true, "an incomplete recommendation row leaves no empty space");
+        }
         assert.deepEqual(f.errors, []);
         console.log(JSON.stringify({ engine, width, cards: geometry.length, unclipped: true }));
       } finally { await f.close(); }
