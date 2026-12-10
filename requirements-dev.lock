@@ -17,7 +17,7 @@ cyclonedx-python-lib==11.11.0
 defusedxml==0.7.1
 deprecated==3.0.0
 fastapi==0.161.1
-filelock==4.2.4
+filelock==4.3.0
 h11==0.16.0
 httpcore2==2.12.0 ; sys_platform != 'emscripten'
 httptools==0.9.0

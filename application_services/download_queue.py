@@ -7,6 +7,9 @@ from application_services.runtime import (
     publish_service,
 )
 
+from application_services.jellyfin_local_index import uses_index
+from providers.catalog import provider_supports_languages, selected_episode_language
+
 globals().update(import_backend_namespace())
 
 
@@ -209,6 +212,19 @@ def _content_already_available(movie: FilmpalastMovie, slug: str) -> tuple[bool,
                 aliases=aliases, series_ids=series_ids,
             ):
                 return True, "in Jellyfin vorhanden"
+            if series_ids and uses_index(jf_client):
+                items, confirmed, _, _ = confirm_jellyfin_episode_membership(series_ids)
+                if items is None or not confirmed:
+                    return True, "Jellyfin nicht erreichbar"
+                with state.jellyfin_cache_lock:
+                    if (config_generation != state.jellyfin_config_generation
+                            or data_generation != state.jellyfin_episode_data_generation):
+                        return True, "Jellyfin-Daten werden gerade aktualisiert"
+                if jf_client.has_episode(
+                    series_title, episode_info[1], episode_info[2], items=items,
+                    aliases=aliases, series_ids=series_ids,
+                ):
+                    return True, "in Jellyfin vorhanden"
         return False, ""
 
     if _existing_valid_movie_path(Path(state.save_path), movie) is not None:
@@ -236,7 +252,7 @@ def _content_already_available(movie: FilmpalastMovie, slug: str) -> tuple[bool,
     return False, ""
 
 
-def _episode_candidates(movie, slug, episode, known, refresh, cancelled, gate_seen):
+def _episode_candidates(movie, slug, episode, known, refresh, cancelled, gate_seen, *, fallback_only=False):
     """Resolve providers one at a time, including after a failed transfer."""
     from features.episode_source_probe import episode_source_providers
 
@@ -244,16 +260,25 @@ def _episode_candidates(movie, slug, episode, known, refresh, cancelled, gate_se
     providers = list(episode_source_providers(provider_priority("series"), provider_priority("anime")))
     # Keep the explicitly selected source usable, including anime-only catalogs.
     if original_provider not in providers:
-        providers.insert(len(providers) - int("serienstream" in providers), original_provider)
-    providers.sort(key=lambda provider: provider == "serienstream")
+        providers.append(original_provider)
+    order = {provider: index for index, provider in enumerate(provider_order("series"))}
+    preferred = _movie_provider(movie, slug) if getattr(movie, "_subscription_new_source", False) else ""
+    providers.sort(key=lambda provider: (
+        provider != preferred, provider == "serienstream", order.get(provider, len(order)),
+    ))
     known = [movie, *known]
     title = strip_episode_suffix(movie.title) or movie.title
+    required_language = _queue_requested_language(slug)
     aliases = None
     seen = set()
     for provider in providers:
         if (cancelled and cancelled()) or not _queue_slug_claimed(slug):
             return
-        if provider == "serienstream" and not state.provider_health.routing_allowed(provider):
+        if (required_language and provider in PROVIDER_CATALOG
+                and not provider_supports_languages(provider, (required_language,))
+                and selected_episode_language(provider, slug) != required_language):
+            continue
+        if provider == "serienstream" and (fallback_only or not state.provider_health.routing_allowed(provider)):
             gate_seen[0] = gate_seen[0] or original_provider == provider
             continue
         candidates = [candidate for candidate in known if candidate.hosters
@@ -305,6 +330,8 @@ def run_download_queue(
     movie_fallbacks: Optional[Dict[str, List[FilmpalastMovie]]] = None,
     start_queue: bool = True,
     cancelled: Optional[Callable[[], bool]] = None,
+    *,
+    fallback_only: bool = False,
 ):
     """jobs: Liste von (movie, slug)-Paaren. Der slug ist der Queue-Schlüssel
     (z.B. 'serienstream:the-last-of-us-s01e01') – daraus wird die Serie/Staffel/
@@ -316,7 +343,7 @@ def run_download_queue(
     geladen. Provider-Sperren lassen ihren logischen Queue-Claim offen."""
     out_root.mkdir(parents=True, exist_ok=True)
     unsupported_domains: set = set()
-    gated_jobs: List[tuple] = []   # (movie, slug) die am Captcha-Gate hingen
+    gated_jobs: List[tuple] = []
     queued_slugs: set = set()
 
     for movie, movie_slug in jobs:
@@ -371,6 +398,7 @@ def run_download_queue(
             )
             episode_candidates = _episode_candidates(
                 movie, movie_slug, ep_info, known, refresh, cancelled, gate_seen,
+                fallback_only=fallback_only,
             )
             source_movies = []
             source_fallbacks_loaded = [True]
@@ -406,7 +434,7 @@ def run_download_queue(
             if ep_info and gate_seen[0] and provider_for_value(movie_slug) == "serienstream":
                 # s.to-Gate aktiv UND kein Fallback nutzbar – bis zur nächsten
                 # Provider-Probe zurückstellen (NICHT als erledigt zählen).
-                gated_jobs.append((original_movie, movie_slug))
+                gated_jobs.append((original_movie, movie_slug, source_movies))
                 log("  Zurückgestellt – serienstream Captcha-Gate aktiv (Fallback erfolglos)", "warn")
             elif ep_info and not (cancelled and cancelled()) and _queue_slug_claimed(movie_slug):
                 # Eine heute nicht extrahierbare Episode ist nicht automatisch
@@ -425,9 +453,9 @@ def run_download_queue(
                             for source in source_movies
                         ) else "source_unavailable"
                     ),
+                    sources=source_movies,
                 ):
                     queued_slugs.add(movie_slug)
-                    log("  Keine nutzbare Quelle – automatische Wiederholung vorgemerkt", "warn")
                 elif _queue_slug_claimed(movie_slug):
                     on_job_done(
                         False,
@@ -469,8 +497,8 @@ def run_download_queue(
             cancelled=cancelled,
             gate_seen=gate_seen,
             episode_candidates=episode_candidates,
-            gate_retry=lambda reason="provider_gate", primary=original_movie, slug=movie_slug: _defer_provider_episode(
-                primary, slug, out_root, movie_fallbacks, reason=reason,
+            gate_retry=lambda reason="provider_gate", primary=original_movie, slug=movie_slug, sources=source_movies: _defer_provider_episode(
+                primary, slug, out_root, movie_fallbacks, reason=reason, sources=sources,
             ),
         )
         if enqueued:
@@ -480,11 +508,12 @@ def run_download_queue(
     # für einen einzelnen Vorbereitungsjob ohne Erfolg.
     if gated_jobs:
         deferred = 0
-        for gated_movie, gated_slug in gated_jobs:
+        for gated_movie, gated_slug, gated_sources in gated_jobs:
             if (cancelled and cancelled()) or not _queue_slug_claimed(gated_slug):
                 continue
             if _defer_provider_episode(
                 gated_movie, gated_slug, out_root, movie_fallbacks,
+                sources=gated_sources,
             ):
                 deferred += 1
                 queued_slugs.add(gated_slug)

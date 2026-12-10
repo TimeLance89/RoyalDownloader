@@ -969,6 +969,8 @@ async def api_series(mode: str = "search", query: str = "", letter: str = "", pa
                     title=series.title, base_slug=series.base_slug,
                     sample_slug=series.all_episodes[0].slug if series.all_episodes else "",
                     sample_url=series.url,
+                    year=series.year,
+                    cover_url=series.cover_url,
                 )
                 state.series_cache[series.base_slug] = series
                 provider = provider_for_value(stub.sample_slug or stub.base_slug or stub.sample_url)
@@ -1974,4 +1976,4 @@ async def api_aniworld_detail(
         raise HTTPException(404, str(exc)) from exc
     except Exception as exc:
         log(f"AniWorld-Details fehlgeschlagen: {exc}", "warn")
-        raise HTTPException(502, f"AniWorld-Details sind nicht verfügbar: {exc}") from exc
+        raise HTTPException(502, "AniWorld konnte die Folgen gerade nicht laden. Bitte erneut versuchen.") from exc

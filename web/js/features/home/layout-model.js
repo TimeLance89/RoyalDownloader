@@ -1,3 +1,5 @@
+export const HOME_SPOTLIGHT_SLOTS = 7;
+
 export const HOME_RAIL_CATALOG = [
   { id: "personal", trackId: "home-movies-track", title: "Für dich ausgewählt", eyebrow: "Persönlich", description: "Aus deinen Klicks, Downloads und Favoriten.", layout: "spotlight", wallpaperOnly: true },
   { id: "saved", trackId: "home-saved-track", title: "Deine Merkliste", eyebrow: "Für später", description: "Filme und Serien, die du mit Merken gespeichert hast." },
