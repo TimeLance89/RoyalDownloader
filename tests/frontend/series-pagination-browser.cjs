@@ -116,10 +116,13 @@ async function waitUntil(page, predicate) {
     const { page, errors } = run;
     let releaseRefresh;
     const refreshGate = new Promise(resolve => { releaseRefresh = resolve; });
+    const seriesPageModes = [];
     try {
       for (const catalog of ["movies", "series"]) {
         await page.route(`**/api/${catalog}?**`, async route => {
-          const number = Number(new URL(route.request().url()).searchParams.get("page") || 1);
+          const params = new URL(route.request().url()).searchParams;
+          const number = Number(params.get("page") || 1);
+          if (catalog === "series" && number === 2) seriesPageModes.push(params.get("mode"));
           if (number === 1) await refreshGate;
           return route.fulfill({ json: {
             results: Array.from({ length: 32 }, (_, index) => ({
@@ -132,12 +135,13 @@ async function waitUntil(page, predicate) {
       }
       await page.evaluate(() => {
         const data = fixtureApp.home.homeData.get();
-        for (const [key, prefix] of [["newMovies", "filmpalast"], ["discoverySeries", "serienstream"]]) {
+        for (const [key, prefix] of [["newMovies", "filmpalast"], ["latestSeries", "serienstream"]]) {
           data[key].splice(0, Infinity, ...Array.from({ length: 32 }, (_, index) => ({
             title: `Cached ${key} ${index}`, slug: `${prefix}:cached-${index}`,
             base_slug: `${prefix}:cached-${index}`, cover_url: "/fixture-art.svg",
           })));
         }
+        data.discoverySeries.splice(0, Infinity, { title: "Popular Series", base_slug: "serienstream:popular" });
         fixtureApp.discovery.movieActions.syncFpCatalogFromHome({ fresh: true });
         fixtureApp.discovery.movieActions.syncSeriesCatalogFromHome({ fresh: true });
       });
@@ -146,10 +150,14 @@ async function waitUntil(page, predicate) {
       ]) {
         await page.evaluate(tab => fixtureApp.core.actions.switchTab(tab), tab);
         await page.waitForFunction(id => !document.getElementById(id).classList.contains("hidden"), marker, { timeout: 1000 });
+        if (tab === "serien") {
+          assert.equal(await page.evaluate(() => fixtureApp.discovery.seriesState.results[0]?.title), "Cached latestSeries 0");
+        }
         await page.locator(`#${marker}`).scrollIntoViewIfNeeded();
         await page.waitForFunction(id => document.getElementById(id).children.length === 64, shelf);
         console.log(`cached ${tab} ${width}px: pagination is active before the background refresh returns`);
       }
+      assert.deepEqual(seriesPageModes, ["new"]);
       assert.deepEqual(errors, []);
     } finally { releaseRefresh(); await run.close(); }
   }

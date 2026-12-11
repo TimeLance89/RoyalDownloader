@@ -31,7 +31,10 @@ const { fixture } = require("./performance-fixture.cjs");
           items.map(item => [item.slug, [1421, 153312].includes(item.tmdb_id) ? "owned" : "missing"]),
         ) } });
       });
-      await page.evaluate(() => { fixtureApp.home.homeData.get().discoverySeries.length = 0; });
+      await page.evaluate(() => {
+        fixtureApp.home.homeData.get().latestSeries.length = 0;
+        fixtureApp.home.homeData.get().discoverySeries.length = 0;
+      });
       await page.locator(`${mobile ? ".mobile-tabs" : ".tabs"} .tab-btn[data-tab="serien"]:visible`).first()[mobile ? "tap" : "click"]();
       const rows = page.locator("#series-results .result-card");
       await rows.first().scrollIntoViewIfNeeded();
