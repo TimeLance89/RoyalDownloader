@@ -79,8 +79,11 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === "/api/tmdb/movie") {
         if (dockSlow) await new Promise(resolve => setTimeout(resolve, 600));
-        data = { movie: { title: "Dock Fixture", trailer: { site: "YouTube", key: "abcdefghijk" } } };
+        data = route.request().postDataJSON().slug === "movie-fixture"
+          ? { movie: { title: "Movie Fixture", tmdb_id: 321, year: "2024" } }
+          : { movie: { title: "Dock Fixture", trailer: { site: "YouTube", key: "abcdefghijk" } } };
       }
+      if (url.pathname === "/api/movie/movie-fixture") data = { hosters: [], availability: { complete: true } };
       if (url.pathname === "/api/home/layout") {
         if (route.request().method() === "PUT") {
           layoutWrites++; layout = route.request().postDataJSON();
@@ -876,17 +879,47 @@ const server = createServer(async (req, res) => {
     slowAniworldDetail = false; aniworldFixture = false;
     if (!hadGerman) await page.evaluate(() => { sharedPresentation.providers.get().contentLanguages.delete("de"); syncAniworldNavigationVisibility(); });
 
-    movieSubscriptions = [{ key: "tmdb:321", tmdb_id: 321, source_slug: "movie-fixture", title: "Movie Fixture", year: "2024", target_quality: "best", cleanup_mode: "keep", status: "upgrade" }];
+    movieSubscriptions = [
+      { key: "tmdb:321", tmdb_id: 321, source_slug: "movie-fixture", title: "Movie Fixture", year: "2024",
+        target_quality: "best", cleanup_mode: "keep", status: "upgrade", requested_by_user_id: "fixture", first_downloaded_at: 123 },
+      { key: "tmdb:654", title: "Other Member Movie", requested_by_user_id: "other-member", first_downloaded_at: 124 },
+    ];
     socket.send(JSON.stringify({ type: "movie_subscriptions_update", movie_subscriptions: movieSubscriptions }));
+    const movieAboCard = page.getByRole("button", { name: "Filmdetails zu Movie Fixture öffnen" });
+    const movieDetails = page.locator("#fp-detail-modal");
+    const movieRules = page.locator("#movie-subscription-modal");
+    await page.evaluate(() => switchTab("filme"));
+    await movieAboCard.waitFor();
+    await page.locator("#notif-bell").click();
+    await page.locator('[data-notif-filter="downloaded"]').click();
+    const movieReceipt = page.getByRole("button", { name: "Movie Fixture öffnen", exact: true });
+    await movieReceipt.waitFor();
+    assert.match(await movieReceipt.textContent(), /Film geladen/);
+    assert.equal(await page.getByRole("button", { name: "Other Member Movie öffnen", exact: true }).count(), 0);
+    await movieReceipt.click();
+    await movieDetails.waitFor({ state: "visible" });
+    assert.equal(await page.locator("#fp-detail-title").textContent(), "Movie Fixture");
+    await page.locator("#fp-detail-close").click();
+
+    async function openMovieRules() {
+      await movieAboCard.click();
+      await movieDetails.waitFor({ state: "visible" });
+      assert.equal(await page.locator("#fp-detail-title").textContent(), "Movie Fixture");
+      assert.equal(await movieRules.isVisible(), false);
+      await page.locator("#fp-detail-subscribe").click();
+      await movieRules.waitFor({ state: "visible" });
+    }
+
     for (let i = 0; i < 3; i++) {
       await page.evaluate(() => switchTab("filme"));
-      await page.locator("#movie-subscriptions-list .subscription-card").click();
+      await openMovieRules();
       await page.locator('#movie-subscription-modal label:has(input[name="movie-target-quality"][value="1080p"])').click();
       await page.locator("#movie-upgrade-enabled").uncheck();
       await page.locator("#movie-subscription-save").click();
       await page.waitForFunction(() => document.getElementById("movie-subscription-modal").classList.contains("hidden"));
       assert.equal(movieSubscriptionWrites.length, i + 1);
       assert.deepEqual(movieSubscriptionWrites[i], { source_slug: "movie-fixture", title: "Movie Fixture", year: "2024", tmdb_id: 321, cover_url: "", target_quality: "1080p", cleanup_mode: "keep", upgrade_enabled: false });
+      await page.locator("#fp-detail-close").click();
       await page.locator("#movie-subscriptions-check").click();
       await page.waitForFunction(() => !document.getElementById("movie-subscriptions-check").disabled);
       assert.equal(movieSubscriptionChecks, i + 1);
@@ -902,7 +935,7 @@ const server = createServer(async (req, res) => {
     await page.locator("#movie-subscriptions-check").click();
     await page.waitForFunction(() => !document.querySelector('#movie-subscriptions-list [data-view-state="error"]'));
     slowMovieSubscriptionSave = true;
-    await page.locator("#movie-subscriptions-list .subscription-card").click();
+    await openMovieRules();
     await page.locator("#movie-subscription-save").click();
     await page.waitForFunction(() => document.getElementById("movie-subscription-save").disabled);
     await page.keyboard.press("Escape");
@@ -910,10 +943,12 @@ const server = createServer(async (req, res) => {
     await page.waitForTimeout(500);
     assert.equal(await page.locator("#movie-subscription-modal").innerHTML(), closedMovieRule);
     slowMovieSubscriptionSave = false;
-    await page.locator("#movie-subscriptions-list .subscription-card").click();
+    if (await movieDetails.isVisible()) await page.locator("#fp-detail-close").click();
+    await openMovieRules();
     await page.locator("#movie-subscription-remove").click();
     await page.waitForFunction(() => document.getElementById("movie-subscription-modal").classList.contains("hidden"));
-    assert.equal(await page.locator("#movie-subscriptions-list .subscription-card").count(), 0);
+    await page.locator("#fp-detail-close").click();
+    assert.equal(await movieAboCard.count(), 0);
 
     for (let i = 0; i < 3; i++) {
       await page.evaluate(() => switchTab("kalender"));
