@@ -136,7 +136,12 @@ def verify_credentials(username: str, password: str) -> bool:
         # nicht spürbar schneller beantwortet wird als ein falsches Passwort.
         appauth.verify_password(str(password or ""), user.get("password_hash", ""))
         return False
-    if user.get("source") == "env": return secrets.compare_digest(str(password or ""), str(user.get("env_password", "")))
+    if user.get("source") == "env" and not user.get("password_hash"):
+        # An environment-only account can still be resolved before first migration.
+        legacy_password = str(user.get("env_password") or "")
+        return bool(legacy_password and secrets.compare_digest(
+            str(password or "").encode("utf-8"), legacy_password.encode("utf-8"),
+        ))
     verified = appauth.verify_password(str(password or ""), user.get("password_hash", ""))
     if verified:
         try:
@@ -160,29 +165,41 @@ def current_user_id(headers, cookies, *, touch: bool = True) -> str:
     return str(user.get("id")) if user else ""
 
 
-def _authorized_basic_header(value: str, guard_key: str = "") -> bool:
-    """Erlaubt weiterhin `Authorization: Basic` für Skripte und Monitoring."""
+def _basic_user(value: str, guard_key: str) -> dict | None:
     if not value or not value.startswith("Basic "):
-        return False
+        return None
     try:
         decoded = base64.b64decode(value[6:], validate=True).decode("utf-8")
         username, password = decoded.split(":", 1)
     except Exception:
-        return False
+        return None
     key = guard_key or "basic-global"
     guard = _runtime_dependencies().basic_auth_guard
     if guard.retry_after(key):
-        return False
+        return None
     user = _session_users().find(username)
     if user and user.get("mfa", {}).get("enabled"):
         # Reject before hashing: Basic has no second-factor exchange.
-        return False
+        return None
     authenticated = verify_credentials(username, password)
     if authenticated:
         guard.register_success(key)
-    else:
-        guard.register_failure(key)
-    return authenticated
+        return user or {"id": "admin-legacy", "role": "admin"}
+    guard.register_failure(key)
+    return None
+
+
+def _authorized_basic_header(value: str, guard_key: str = "") -> bool:
+    """Erlaubt weiterhin `Authorization: Basic` für Skripte und Monitoring."""
+    return _basic_user(value, guard_key) is not None
+
+
+def http_user(request) -> dict | None:
+    """Resolve the actor without extending the legacy Basic policy to v1."""
+    user = current_user(request.headers, request.cookies, touch=False)
+    if user or request.url.path.startswith("/api/v1/"):
+        return user
+    return _basic_user(request.headers.get("authorization", ""), client_key(request))
 
 
 def _bearer_token(headers) -> str:

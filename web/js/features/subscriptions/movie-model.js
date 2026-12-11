@@ -1,13 +1,9 @@
 export function movieSubscriptionFor(items, slug, movie) {
   const tmdbId = String(movie?.tmdb_id || "").trim();
-  if (tmdbId) {
-    return items.find(
-      (entry) => String(entry.tmdb_id || "") === tmdbId,
-    ) || null;
-  }
-  return items.find(
-    (entry) => entry.source_slug === slug,
-  ) || null;
+  const identity = tmdbId && items.find(entry => String(entry.tmdb_id || "") === tmdbId);
+  return identity || items.find(entry => (
+    !tmdbId || !entry.tmdb_id
+  ) && (entry.source_slug || entry.key) === slug) || null;
 }
 
 export function movieSubscriptionStatus(entry) {

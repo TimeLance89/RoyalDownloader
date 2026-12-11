@@ -23,6 +23,11 @@ import { createNotifications } from "../features/notifications/index.js";
 import { libraryCheckedLabel } from "../features/subscriptions/model.js";
 
 export function composeSubscriptions({ movieSubscriptions, movieSubscriptionRules, subscriptions, seriesState, artworkUrls, getCore, getDiscovery, getHome, getIntegrations, getProfile }) {
+  function openSubscribedMovie(entry, trigger) {
+    const slug = entry.source_slug || (entry.tmdb_id ? `tmdb:${entry.tmdb_id}` : entry.key);
+    return getDiscovery().movieActions.selectFpRow(slug, entry, trigger);
+  }
+
   const services = {
   subscriptionSummary: createSubscriptionSummary(document.getElementById("series-subscriptions-list"), document.getElementById("series-subscriptions-count"), {
         getItems: () => services.subscriptions.get().items, open: ((...args) => services.actions.openWatchlistEntry(...args)),
@@ -33,7 +38,8 @@ export function composeSubscriptions({ movieSubscriptions, movieSubscriptionRule
   movieSubscriptionRules,
   movieSubscriptionFor: (slug, movie) => movieSubscriptionFor(movieSubscriptions.get().items, slug, movie),
   movieSubscriptionView: createMovieSubscriptionsView(document.querySelector(".movie-subscriptions"), {
-        model: movieSubscriptions, subscriptionMonogram, open: movieSubscriptionRules.open,
+        model: movieSubscriptions, subscriptionMonogram, open: openSubscribedMovie,
+        coverCandidates: url => artworkUrls.coverThumbnailCandidates(url),
       }),
   subscriptions,
   subscriptionRules: createSubscriptionRules(document.getElementById("watch-mode-modal"), {
@@ -68,7 +74,7 @@ export function composeSubscriptions({ movieSubscriptions, movieSubscriptionRule
         getSnapshotVersion: () => subscriptions.revision,
         check: subscriptions.check, onSnapshot: subscriptions.accept,
         openEntry: (slug, movie) => movie
-          ? getDiscovery().movieActions.selectFpRow(movie.source_slug || movie.key, movie)
+          ? openSubscribedMovie(movie)
           : services.actions.openWatchlistEntry(slug),
         openLibrary: () => getCore().actions.switchTab("bibliothek"),
         coverUrl: url => artworkUrls.coverUrl(url), subscriptionMonogram, libraryCheckedLabel,

@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from core.auth import normalize_username, validate_username
+from core.auth import hash_password, normalize_username, validate_username
 
 ADMIN, MEMBER = "admin", "member"
 
@@ -37,12 +37,23 @@ class UserStore:
             self._migrate_legacy(legacy_account)
 
     def _load(self) -> None:
+        if os.name == "posix" and not self._path.is_symlink():
+            try:
+                if self._path.stat().st_mode & 0o077:
+                    self._path.chmod(0o600)
+            except FileNotFoundError:
+                pass
         try: raw = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError): return
         migrated = False
         for item in raw.get("users", []) if isinstance(raw, dict) else []:
             if not isinstance(item, dict) or not item.get("id") or not item.get("username"): continue
             stored = dict(item)
+            if "env_password" in stored:
+                legacy_password = stored.pop("env_password")
+                if stored.get("source") == "env" and legacy_password and not stored.get("password_hash"):
+                    stored["password_hash"] = hash_password(legacy_password)
+                migrated = True
             is_legacy_admin = str(stored["id"]) == "admin-legacy"
             if (
                 "taste_onboarding_required" not in stored
@@ -77,7 +88,10 @@ class UserStore:
 
     def _migrate_legacy(self, account: dict) -> None:
         username = validate_username(account["username"])
-        self._users["admin-legacy"] = {"id": "admin-legacy", "username": username, "display_name": username, "password_hash": account.get("password_hash", ""), "env_password": account.get("env_password", ""), "source": account.get("source", "settings"), "role": ADMIN, "enabled": True, "setup_required": False, "jellyfin_user_id": "", "jellyfin_user_name": "", "avatar_id": "", "taste_onboarding_required": False, "taste_onboarding_completed_at": time.time(), "created_at": time.time(), "updated_at": time.time()}
+        password_hash = account.get("password_hash", "")
+        if not password_hash and account.get("source") == "env" and account.get("env_password"):
+            password_hash = hash_password(account["env_password"])
+        self._users["admin-legacy"] = {"id": "admin-legacy", "username": username, "display_name": username, "password_hash": password_hash, "source": account.get("source", "settings"), "role": ADMIN, "enabled": True, "setup_required": False, "jellyfin_user_id": "", "jellyfin_user_name": "", "avatar_id": "", "taste_onboarding_required": False, "taste_onboarding_completed_at": time.time(), "created_at": time.time(), "updated_at": time.time()}
         self._save()
 
     def ensure_legacy(self, account: dict) -> None:
@@ -248,13 +262,13 @@ class UserStore:
         with self._lock:
             user = self._users.get(user_id)
             if not user: raise ValueError("Benutzer nicht gefunden.")
-            user.update(password_hash=password_hash, env_password="", source="settings", setup_required=False, updated_at=time.time()); self._save(); return self.public(user)
+            user.update(password_hash=password_hash, source="settings", setup_required=False, updated_at=time.time()); self._save(); return self.public(user)
 
     def reset_password(self, user_id: str) -> dict:
         with self._lock:
             user = self._users.get(user_id)
             if not user: raise ValueError("Benutzer nicht gefunden.")
-            user.update(password_hash="", env_password="", setup_required=True, updated_at=time.time()); self._save(); return self.public(user)
+            user.update(password_hash="", setup_required=True, updated_at=time.time()); self._save(); return self.public(user)
 
     def complete_taste_onboarding(self, user_id: str) -> dict:
         with self._lock:

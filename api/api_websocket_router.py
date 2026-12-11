@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 
-from core.proxy_security import client_ip, host_allowed, origin_matches
+from core.proxy_security import client_ip, host_allowed, https_transport_allowed, origin_matches
 
 
 DEFAULT_WS_MAX_CONNECTIONS_PER_CLIENT = 4
@@ -36,6 +36,7 @@ class WebSocketDependencies:
     auth_required: Callable[[], bool]
     authenticated_mobile_token: Callable[..., str]
     authenticated_web_token: Callable[..., str]
+    movie_subscription_event: Callable[[WebSocket, dict], dict | None] | None = None
 
 
 def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -112,7 +113,7 @@ def create_websocket_router(
         versioned: bool,
         touch: bool,
     ) -> bool:
-        if not host_allowed(websocket):
+        if not host_allowed(websocket) or not https_transport_allowed(websocket):
             return False
         if not dependencies.auth_required():
             return True
@@ -162,9 +163,13 @@ def create_websocket_router(
         message_times: deque[float] = deque()
         connected = False
         try:
+            options = {}
+            if dependencies.movie_subscription_event is not None:
+                options["movie_subscription_event"] = lambda payload: dependencies.movie_subscription_event(websocket, payload)
             await dependencies.manager.connect(
                 websocket,
                 initial_payload_factory=snapshot_payload if is_v1 else None,
+                **options,
             )
             connected = True
             loop = asyncio.get_running_loop()

@@ -16,7 +16,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from core.proxy_security import host_allowed, origin_matches
+from core.proxy_security import host_allowed, https_transport_allowed, origin_matches
 
 
 PUBLIC_API_METHODS = {
@@ -71,6 +71,16 @@ MOBILE_LEGACY_API_PATHS = frozenset({
 })
 
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+ADMIN_WRITE_PATHS = frozenset({
+    "/api/config", "/api/session/clear-cookies",
+    "/api/jellyfin/config", "/api/jellyfin/users", "/api/tmdb/config",
+    "/api/seerr/config", "/api/seerr/sync", "/api/telegram/config",
+})
+ADMIN_WRITE_PREFIXES = ("/api/automation/", "/api/storage/", "/api/updater/", "/api/providers/", "/api/modules/")
+ADMIN_READ_PATHS = frozenset({"/api/browse-dir"})
+ADMIN_PRIVATE_PREFIXES = ("/api/providers/serienstream/verification",)
+
 DEFAULT_MAX_API_BODY_BYTES = 2 * 1024 * 1024
 MIN_MAX_API_BODY_BYTES = 64 * 1024
 MAX_MAX_API_BODY_BYTES = 16 * 1024 * 1024
@@ -92,6 +102,7 @@ class SecurityDependencies:
     client_key: Callable[[Request], str]
     request_is_secure: Callable[[Request], bool]
     public_translate_limiter: Any
+    http_user: Callable[[Request], dict | None] | None = None
 
 
 def _max_api_body_bytes() -> int:
@@ -129,6 +140,18 @@ def is_public_path(path: str, method: str, setup_required: Callable[[], bool]) -
     ):
         return True
     return not path.startswith("/api/")
+
+
+def requires_administrator(path: str, method: str) -> bool:
+    if path.startswith("/api/v1/"):
+        path = "/api/" + path.removeprefix("/api/v1/")
+    if path in ADMIN_READ_PATHS or any(
+        path == prefix or path.startswith(prefix + "/") for prefix in ADMIN_PRIVATE_PREFIXES
+    ):
+        return True
+    return method in UNSAFE_METHODS and (
+        path in ADMIN_WRITE_PATHS or path.startswith(ADMIN_WRITE_PREFIXES)
+    )
 
 
 def is_mobile_legacy_path(path: str) -> bool:
@@ -249,6 +272,11 @@ def install_authentication_middleware(
                 },
             ))
 
+        if not https_transport_allowed(request):
+            return hardened(JSONResponse(
+                status_code=426,
+                content={"detail": "HTTPS erforderlich.", "code": "https_required"},
+            ))
         if path.startswith("/api/"):
             maximum = _max_api_body_bytes()
             if _content_length_too_large(request, maximum):
@@ -314,6 +342,13 @@ def install_authentication_middleware(
                 allow_basic=not is_v1,
             )
         if public_path or authenticated:
+            if not public_path and requires_administrator(path, request.method):
+                user = await run_in_threadpool(dependencies.http_user, request) if dependencies.http_user else None
+                if not user or user.get("role") != "admin":
+                    return hardened(JSONResponse(
+                        status_code=403,
+                        content={"detail": "Administratorrechte erforderlich.", "code": "access_denied"},
+                    ))
             try:
                 return hardened(await call_next(request))
             except RequestBodyTooLarge:

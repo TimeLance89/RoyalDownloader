@@ -169,6 +169,7 @@ from api.api_library_router import (
     movie_subscription_key,
     movie_subscription_lookup,
     movie_subscriptions_payload,
+    movie_subscription_socket_event,
 )
 from api.api_administration_router import (
     AutomationConfigBody,
@@ -660,6 +661,7 @@ install_authentication_middleware(
         client_key=client_key,
         request_is_secure=lambda request: _request_is_secure(request),
         public_translate_limiter=PUBLIC_TRANSLATE_LIMITER,
+        http_user=_auth_service.http_user,
     ),
 )
 
@@ -947,8 +949,6 @@ app.include_router(create_setup_router(SetupDependencies(
 library_router = create_library_router(sys.modules[__name__])
 register_domain_router("library", library_router)
 app.router.routes.extend(library_router.routes)
-
-
 (
     websocket_router,
     websocket_snapshot_payload,
@@ -961,6 +961,7 @@ app.router.routes.extend(library_router.routes)
     manager=ws_manager,
     build_queue_payload=lambda: build_queue_payload(),
     watchlist_payload=lambda: watchlist_payload(),
+    movie_subscription_event=movie_subscription_socket_event,
     auth_required=lambda: auth_required(),
     authenticated_mobile_token=lambda *args, **kwargs: authenticated_mobile_token(
         *args, **kwargs,

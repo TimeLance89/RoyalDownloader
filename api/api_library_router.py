@@ -659,12 +659,60 @@ class MovieSubscriptionBody(BaseModel):
     upgrade_enabled: bool = True
 
 
+def _movie_subscription_viewer(request: Request | None) -> dict:
+    if request is None:
+        return {"role": "admin"}
+    from application_services.auth import http_user
+
+    user = http_user(request)
+    if not user:
+        raise HTTPException(403, "Profilsitzung erforderlich.")
+    return user
+
+
+def _can_manage_movie_subscription(entry: dict, user: dict) -> bool:
+    return user.get("role") == "admin" or bool(
+        user.get("id") and entry.get("requested_by_user_id") == user["id"]
+    )
+
+
+def movie_subscriptions_for_viewer(payload: dict, user: dict) -> dict:
+    return {
+        **payload,
+        "movie_subscriptions": [
+            entry for entry in payload.get("movie_subscriptions", [])
+            if not entry.get("requested_by_user_id") or _can_manage_movie_subscription(entry, user)
+        ],
+    }
+
+
+def movie_subscription_socket_event(socket, payload: dict) -> dict | None:
+    from application_services.auth import current_user
+
+    viewer = current_user(socket.headers, socket.cookies, touch=False)
+    if viewer:
+        return movie_subscriptions_for_viewer(payload, viewer)
+    return None
+
+
+def _movie_subscription_response(user: dict) -> dict:
+    return movie_subscriptions_for_viewer(movie_subscriptions_payload(), user)
+
+
+def _broadcast_movie_subscription_response(user: dict) -> dict:
+    payload = movie_subscriptions_payload()
+    broadcast({"type": "movie_subscriptions_update", **payload})
+    return movie_subscriptions_for_viewer(payload, user)
+
+
 @router.post("/api/v1/movie-subscriptions")
 @router.post("/api/movie-subscriptions")
 async def api_movie_subscription_save(body: MovieSubscriptionBody, request: Request = None):
     if state.jellyfin_cfg.get("provider") == "plex" and body.cleanup_mode != "keep":
         raise HTTPException(400, "Automatische Löschregeln sind für Plex gesperrt.")
-    taste_profile, requested_by_user_id = await run_in_threadpool(_personal_taste_store, request)
+    viewer = await run_in_threadpool(_movie_subscription_viewer, request)
+    taste_profile, _ = await run_in_threadpool(_personal_taste_store, request)
+    requested_by_user_id = str(viewer.get("id") or "")
     if body.target_quality not in MOVIE_QUALITY_LABELS:
         raise HTTPException(400, "Unbekannte Zielqualität.")
     if body.cleanup_mode not in MOVIE_CLEANUP_LABELS:
@@ -674,8 +722,11 @@ async def api_movie_subscription_save(body: MovieSubscriptionBody, request: Requ
         with state.movie_subscriptions_lock:
             candidate = deepcopy(state.movie_subscriptions)
             entry = next((item for item in candidate if item.get("key") == key), None)
+            if entry is not None and not _can_manage_movie_subscription(entry, viewer):
+                raise HTTPException(409, "Für diesen Film besteht bereits ein Abo im Haushalt.")
             if entry is None:
                 entry = {
+                    "requested_by_user_id": requested_by_user_id,
                     "key": key, "source_slug": body.source_slug,
                     "title": body.title.strip(), "year": body.year.strip(),
                     "tmdb_id": body.tmdb_id, "cover_url": body.cover_url,
@@ -684,8 +735,6 @@ async def api_movie_subscription_save(body: MovieSubscriptionBody, request: Requ
                     "pending_slug": "", "watched_deleted": False,
                 }
                 candidate.append(entry)
-            if requested_by_user_id:
-                entry["requested_by_user_id"] = requested_by_user_id
             entry.update({
                 "source_slug": body.source_slug,
                 "target_quality": normalize_movie_quality(body.target_quality),
@@ -712,18 +761,17 @@ async def api_movie_subscription_save(body: MovieSubscriptionBody, request: Requ
         threading.Thread(
             target=check_movie_subscriptions, args=([entry],), daemon=True,
         ).start()
-        return movie_subscriptions_payload()
+        return _broadcast_movie_subscription_response(viewer)
 
-    payload = await run_in_threadpool(_work)
-    broadcast({"type": "movie_subscriptions_update", **payload})
-    return payload
+    return await run_in_threadpool(_work)
 
 
 @router.get("/api/v1/movie-subscriptions")
 @router.get("/api/movie-subscriptions")
-async def api_movie_subscriptions_get():
+async def api_movie_subscriptions_get(request: Request = None):
+    viewer = await run_in_threadpool(_movie_subscription_viewer, request)
     def _execute():
-        return movie_subscriptions_payload()
+        return _movie_subscription_response(viewer)
 
     return await run_in_threadpool(_execute)
 
@@ -734,26 +782,33 @@ class MovieSubscriptionKeysBody(BaseModel):
 
 @router.post("/api/v1/movie-subscriptions/check")
 @router.post("/api/movie-subscriptions/check")
-async def api_movie_subscriptions_check(body: MovieSubscriptionKeysBody):
+async def api_movie_subscriptions_check(body: MovieSubscriptionKeysBody, request: Request = None):
+    viewer = await run_in_threadpool(_movie_subscription_viewer, request)
     def _execute():
         with state.movie_subscriptions_lock:
-            entries = (
-                list(state.movie_subscriptions)
-                if not body.keys
-                else [entry for entry in state.movie_subscriptions if entry.get("key") in body.keys]
-            )
-        checked = check_movie_subscriptions(entries)
-        return {"checked": checked, **movie_subscriptions_payload()}
+            entries = [
+                entry for entry in state.movie_subscriptions
+                if (not body.keys or entry.get("key") in body.keys)
+                and _can_manage_movie_subscription(entry, viewer)
+            ]
+        checked = check_movie_subscriptions(entries) if entries else 0
+        return {"checked": checked, **_movie_subscription_response(viewer)}
 
     return await run_in_threadpool(_execute)
 
 
 @router.post("/api/v1/movie-subscriptions/remove")
 @router.post("/api/movie-subscriptions/remove")
-async def api_movie_subscriptions_remove(body: MovieSubscriptionKeysBody):
+async def api_movie_subscriptions_remove(body: MovieSubscriptionKeysBody, request: Request = None):
+    viewer = await run_in_threadpool(_movie_subscription_viewer, request)
     def _work():
         keys = set(body.keys or [])
         with state.movie_subscriptions_lock:
+            if any(
+                entry.get("key") in keys and not _can_manage_movie_subscription(entry, viewer)
+                for entry in state.movie_subscriptions
+            ):
+                raise HTTPException(403, "Dieses Film-Abo wird von einem anderen Profil verwaltet.")
             pending = {
                 str(entry.get("pending_slug") or "")
                 for entry in state.movie_subscriptions
@@ -767,11 +822,9 @@ async def api_movie_subscriptions_remove(body: MovieSubscriptionKeysBody):
             state.movie_subscriptions = candidate
         if pending:
             _cancel_queue_slugs(pending, "Film-Abo entfernt")
-        return movie_subscriptions_payload()
+        return _broadcast_movie_subscription_response(viewer)
 
-    payload = await run_in_threadpool(_work)
-    broadcast({"type": "movie_subscriptions_update", **payload})
-    return payload
+    return await run_in_threadpool(_work)
 
 
 # ── Bibliothek (Watchlist) ───────────────────────────────────────────────────

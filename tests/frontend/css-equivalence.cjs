@@ -48,6 +48,9 @@ const baselineRef = process.env.ROYAL_CSS_BASELINE || "7d93908";
           ?.split("/* End personal recommendations layout. */")[0];
         assert.ok(personalLayout, "Missing scoped personal recommendations layout");
         await page.addStyleTag({ content: personalLayout });
+
+        // The mobile Film-Abos check button now shows a readable label.
+        await page.addStyleTag({ content: "@media (max-width: 480px) { #tab-filme .movie-subscriptions .subscriptions-head .btn { font-size: 12px; } }" });
       }
       // Intentional state bug fix, not a new visual baseline: legacy mobile CSS
       // paints the CLOSED menu's hidden scrim over the whole page. Compare the

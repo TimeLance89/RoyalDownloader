@@ -11,6 +11,18 @@ from features import smart_automation as policy
 from providers.models import FilmpalastMovie
 
 
+def test_movie_subscription_payload_is_scoped_to_the_active_profile():
+    personal = {"key": "mine", "requested_by_user_id": "member-1"}
+    other = {"key": "theirs", "requested_by_user_id": "member-2"}
+    legacy = {"key": "legacy"}
+    payload = {"movie_subscriptions": [personal, other, legacy]}
+
+    member = library.movie_subscriptions_for_viewer(payload, {"id": "member-1", "role": "member"})
+    assert member["movie_subscriptions"] == [personal, legacy]
+    admin = library.movie_subscriptions_for_viewer(payload, {"id": "admin-1", "role": "admin"})
+    assert admin["movie_subscriptions"] == [personal, other, legacy]
+
+
 @pytest.fixture
 def acquisition(monkeypatch):
     movie = FilmpalastMovie('Street Fighter', 'https://example.test/street-fighter')

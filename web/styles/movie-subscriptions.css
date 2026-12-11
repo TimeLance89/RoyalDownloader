@@ -1,4 +1,4 @@
-/* ── Film-Abo Watch-Radar ─────────────────────────────────────────── */
+/* Film subscriptions */
 #tab-filme .movie-subscriptions {
   min-height: 104px;
   grid-template-columns: minmax(218px, .32fr) minmax(0, 1fr);
@@ -42,57 +42,6 @@
   gap: 1px;
 }
 
-#tab-filme .movie-subscriptions-radar {
-  position: relative;
-  display: grid;
-  width: 38px;
-  height: 38px;
-  flex: 0 0 38px;
-  place-items: center;
-  border: 1px solid rgba(229, 9, 20, .42);
-  border-radius: 50%;
-  background: rgba(229, 9, 20, .08);
-  box-shadow: inset 0 0 0 7px rgba(229, 9, 20, .035);
-}
-
-#tab-filme .movie-subscriptions-radar::before,
-#tab-filme .movie-subscriptions-radar::after {
-  content: "";
-  position: absolute;
-  border: 1px solid rgba(229, 9, 20, .26);
-  border-radius: 50%;
-}
-
-#tab-filme .movie-subscriptions-radar::before {
-  width: 22px;
-  height: 22px;
-}
-
-#tab-filme .movie-subscriptions-radar::after {
-  width: 5px;
-  height: 5px;
-  border: 0;
-  background: var(--color-accent);
-  box-shadow: 0 0 12px rgba(229, 9, 20, .85);
-}
-
-#tab-filme .movie-subscriptions-radar i {
-  position: absolute;
-  left: 50%;
-  bottom: 50%;
-  width: 1px;
-  height: 14px;
-  background: linear-gradient(transparent, var(--color-accent));
-  transform: rotate(38deg);
-  transform-origin: 50% 100%;
-}
-
-#tab-filme .movie-subscriptions-kicker {
-  color: var(--color-accent);
-  font: 700 6.5px/1.2 "JetBrains Mono", monospace;
-  letter-spacing: .16em;
-}
-
 #tab-filme .movie-subscriptions .subscriptions-title {
   color: #f3f3f3;
   font: 750 18px/1.12 "Archivo", sans-serif;
@@ -132,119 +81,107 @@
   padding: 1px 3px 3px;
 }
 
-#tab-filme .movie-subscriptions .subscription-card {
-  flex-basis: 260px;
-  grid-template-columns: 38px minmax(0, 1fr) auto 18px;
-  gap: 9px;
-  padding: 9px 8px 9px 9px;
-  border-color: rgba(255, 255, 255, .08);
-  border-radius: 8px;
-  background: #0e0e0e;
-  box-shadow: inset 0 1px rgba(255, 255, 255, .025);
+#tab-filme .movie-subscriptions .subscriptions-list:has(.movie-subscription-card) {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr));
+  align-items: stretch;
+  gap: 10px;
+  padding: 3px;
 }
 
-#tab-filme .movie-subscriptions .subscription-card::before {
-  content: "";
-  position: absolute;
-  inset: auto 8px 0;
-  height: 2px;
-  border-radius: 2px 2px 0 0;
-  background: var(--movie-subscription-state, #46d369);
-  opacity: .78;
-  transform: scaleX(.35);
-  transform-origin: left;
-  transition: transform .2s ease;
-}
-
-#tab-filme .movie-subscriptions .subscription-card:hover,
-#tab-filme .movie-subscriptions .subscription-card:focus-visible {
-  border-color: rgba(255, 255, 255, .2);
-  background: #171717;
-  transform: translateY(-1px);
-}
-
-#tab-filme .movie-subscriptions .subscription-card:hover::before,
-#tab-filme .movie-subscriptions .subscription-card:focus-visible::before {
-  transform: scaleX(1);
-}
-
-#tab-filme .movie-subscriptions .subscription-card[data-status="upgrade"] {
-  --movie-subscription-state: #f5b544;
-}
-
-#tab-filme .movie-subscriptions .subscription-card[data-status="queued"] {
-  --movie-subscription-state: #67a7ff;
-}
-
-#tab-filme .movie-subscriptions .subscription-card[data-status="failed"] {
-  --movie-subscription-state: #ff5b65;
-}
-
-#tab-filme .movie-subscriptions .subscription-card[data-status="watched_deleted"] {
-  --movie-subscription-state: #777;
-}
-
-#tab-filme .movie-subscriptions .subscription-monogram {
-  width: 36px;
-  height: 48px;
-  border: 0;
-  border-radius: 5px;
-  color: var(--color-white);
-  background:
-    linear-gradient(145deg, rgba(229, 9, 20, .9), rgba(87, 2, 8, .68)),
-    #2a080a;
-  box-shadow: 0 8px 18px -10px var(--color-black);
-  font: 750 12px/1 "Archivo", sans-serif;
-}
-
-#tab-filme .movie-subscriptions .subscription-text {
-  gap: 5px;
-}
-
-#tab-filme .movie-subscriptions .subscription-name {
-  font: 650 11.5px/1.15 "DM Sans", sans-serif;
-}
-
-#tab-filme .movie-subscriptions .subscription-meta {
-  overflow: hidden;
-  color: #888;
-  font: 500 8px/1.25 "DM Sans", sans-serif;
-  text-overflow: ellipsis;
-}
-
-#tab-filme .movie-subscriptions .subscription-card.has-new .subscription-meta {
-  color: #b4b4b4;
-}
-
-#tab-filme .movie-subscription-signal {
-  display: flex;
+#tab-filme .movie-subscription-card {
+  --subscription-state-color: #b7c5d5;
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 12px;
   align-items: center;
-  gap: 5px;
-  color: var(--movie-subscription-state, #46d369);
-  font: 700 6.5px/1 "JetBrains Mono", monospace;
-  letter-spacing: .05em;
-  text-transform: uppercase;
+  gap: 12px;
+  min-width: 0;
+  padding: 8px 12px 8px 8px;
+  border: 1px solid #363640;
+  border-radius: 9px;
+  background: #19191f;
+  color: #f7f5f2;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
 }
 
-#tab-filme .movie-subscription-signal i {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-  box-shadow: 0 0 8px currentColor;
+#tab-filme .movie-subscription-card:hover {
+  border-color: #9c8060;
+  background: #222127;
 }
 
-#tab-filme .movie-subscription-open {
-  color: #666;
-  font-size: 19px;
+#tab-filme .movie-subscription-card:focus-visible {
+  outline: 2px solid #e7c68c;
+  outline-offset: -2px;
+}
+
+#tab-filme .movie-subscription-card:is([data-status="upgrade"], [data-status="waiting_source"]) {
+  --subscription-state-color: #e7c68c;
+}
+
+#tab-filme .movie-subscription-card:is([data-status="queued"], [data-status="waiting_window"]) {
+  --subscription-state-color: #a9ccff;
+}
+
+#tab-filme .movie-subscription-card[data-status="failed"] {
+  --subscription-state-color: #ffa0a5;
+}
+
+.movie-subscription-poster {
+  position: relative;
+  display: grid;
+  aspect-ratio: 2 / 3;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 5px;
+  background: #302734;
+  color: #f4d8ac;
+  font: 700 15px/1 "Archivo", sans-serif;
+}
+
+.movie-subscription-poster img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.movie-subscription-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font: 500 12px/1.35 "DM Sans", sans-serif;
+}
+
+.movie-subscription-copy strong {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.movie-subscription-year {
+  color: #b5afba;
+}
+
+.movie-subscription-status {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--subscription-state-color);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.movie-subscription-chevron {
+  color: #d3b17f;
+  font-size: 23px;
   line-height: 1;
-  transition: color .18s, transform .18s;
-}
-
-#tab-filme .subscription-card:hover .movie-subscription-open,
-#tab-filme .subscription-card:focus-visible .movie-subscription-open {
-  color: var(--color-white);
-  transform: translateX(2px);
 }
 
 #tab-filme .movie-subscriptions .subscriptions-empty {
@@ -298,19 +235,8 @@
     border-bottom: 1px solid rgba(255, 255, 255, .08);
   }
 
-  #tab-filme .movie-subscriptions-radar {
-    width: 34px;
-    height: 34px;
-    flex-basis: 34px;
-  }
-
   #tab-filme .movie-subscriptions .subscriptions-list {
     min-height: 66px;
-  }
-
-  #tab-filme .movie-subscriptions .subscription-card {
-    flex-basis: min(84vw, 286px);
-    min-height: 62px;
   }
 }
 
@@ -327,20 +253,6 @@
   }
 
   #tab-filme .movie-subscriptions .subscriptions-head .btn {
-    font-size: 0;
-  }
-
-  #tab-filme .movie-subscriptions .subscriptions-head .btn span {
-    font-size: 15px;
-  }
-
-  #tab-filme .movie-subscriptions .subscription-card {
-    grid-template-columns: 38px minmax(0, 1fr) 18px;
-  }
-
-  #tab-filme .movie-subscription-signal {
-    position: absolute;
-    top: 7px;
-    right: 8px;
+    font-size: 12px;
   }
 }
