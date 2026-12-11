@@ -65,6 +65,7 @@ MOBILE_LEGACY_API_PATHS = frozenset({
     "/api/watchlist/remove",
     "/api/watchlist/check",
     "/api/watchlist/open",
+    "/api/watchlist/downloads/read",
     "/api/movie-subscriptions",
     "/api/movie-subscriptions/check",
     "/api/movie-subscriptions/remove",

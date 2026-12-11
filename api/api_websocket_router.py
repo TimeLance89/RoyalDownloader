@@ -36,7 +36,7 @@ class WebSocketDependencies:
     auth_required: Callable[[], bool]
     authenticated_mobile_token: Callable[..., str]
     authenticated_web_token: Callable[..., str]
-    movie_subscription_event: Callable[[WebSocket, dict], dict | None] | None = None
+    subscription_event: Callable[[WebSocket, dict], dict | None] | None = None
 
 
 def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -164,11 +164,15 @@ def create_websocket_router(
         connected = False
         try:
             options = {}
-            if dependencies.movie_subscription_event is not None:
-                options["movie_subscription_event"] = lambda payload: dependencies.movie_subscription_event(websocket, payload)
+            factory = snapshot_payload if is_v1 else None
+            if dependencies.subscription_event is not None:
+                scope_event = lambda payload: dependencies.subscription_event(websocket, payload)
+                options["subscription_event"] = scope_event
+                if is_v1:
+                    factory = lambda: scope_event(snapshot_payload())
             await dependencies.manager.connect(
                 websocket,
-                initial_payload_factory=snapshot_payload if is_v1 else None,
+                initial_payload_factory=factory,
                 **options,
             )
             connected = True

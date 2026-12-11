@@ -44,8 +44,8 @@ class WSManager:
         self,
         ws: WebSocket,
         initial_payload: dict | None = None,
-        initial_payload_factory: Callable[[], dict] | None = None,
-        movie_subscription_event: Callable[[dict], dict | None] | None = None,
+        initial_payload_factory: Callable[[], dict | None] | None = None,
+        subscription_event: Callable[[dict], dict | None] | None = None,
     ):
         await ws.accept()
         client = _WSClient(ws, self.queue_size)
@@ -56,7 +56,7 @@ class WSManager:
             if initial_payload_factory is not None:
                 initial_payload = await run_in_threadpool(initial_payload_factory)
             if not client.closing:
-                client.sender_task = asyncio.create_task(self._sender(client, initial_payload, movie_subscription_event))
+                client.sender_task = asyncio.create_task(self._sender(client, initial_payload, subscription_event))
         except BaseException:
             self.disconnect(ws)
             raise
@@ -76,17 +76,17 @@ class WSManager:
 
     async def _sender(
         self, client: _WSClient, initial_payload: dict | None,
-        movie_subscription_event: Callable[[dict], dict | None] | None,
+        subscription_event: Callable[[dict], dict | None] | None,
     ):
         try:
             if initial_payload is not None:
                 await client.websocket.send_json(initial_payload)
             while True:
                 payload = await client.queue.get()
-                if payload.get("type") == "movie_subscriptions_update":
-                    if movie_subscription_event is None:
+                if "watchlist" in payload or "movie_subscriptions" in payload:
+                    if subscription_event is None:
                         continue
-                    payload = await run_in_threadpool(movie_subscription_event, payload)
+                    payload = await run_in_threadpool(subscription_event, payload)
                     if payload is None:
                         continue
                 await client.websocket.send_json(payload)

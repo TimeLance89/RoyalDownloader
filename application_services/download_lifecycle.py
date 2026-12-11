@@ -9,12 +9,12 @@ from core.queue_jobs import (
     SOURCE_RETRY_MIN_ATTEMPTS, source_retry_after_failure,
 )
 from integrations.jellyfin_reads import background_inventory_reads
-
 from application_services.runtime import (
     backend_value,
     import_backend_namespace,
     publish_service,
 )
+from application_services.watchlist_profiles import owns_watchlist_entry
 from features.monster_series_extension import (
     monster_source_episode_slug,
     parse_monster_virtual_episode,
@@ -239,9 +239,10 @@ def on_job_done(
                     pending.discard(slug)
                     failures.pop(slug, None)
                     (entry.get("exhausted_source_retries") or {}).pop(slug, None)
-                    _record_watchlist_download_notification(
-                        entry, slug, audio_check_status=(terminal_job or {}).get("audio_check_status", ""),
-                    )
+                    if owns_watchlist_entry(entry, (terminal_job or {}).get("requested_by_user_id") or None):
+                        _record_watchlist_download_notification(
+                            entry, slug, audio_check_status=(terminal_job or {}).get("audio_check_status", ""),
+                        )
                     if not pending:
                         state.watchlist_new_slugs.pop(base_slug, None)
                 elif msg != "Abgebrochen":

@@ -169,7 +169,7 @@ from api.api_library_router import (
     movie_subscription_key,
     movie_subscription_lookup,
     movie_subscriptions_payload,
-    movie_subscription_socket_event,
+    subscription_socket_event,
 )
 from api.api_administration_router import (
     AutomationConfigBody,
@@ -961,7 +961,7 @@ app.router.routes.extend(library_router.routes)
     manager=ws_manager,
     build_queue_payload=lambda: build_queue_payload(),
     watchlist_payload=lambda: watchlist_payload(),
-    movie_subscription_event=movie_subscription_socket_event,
+    subscription_event=subscription_socket_event,
     auth_required=lambda: auth_required(),
     authenticated_mobile_token=lambda *args, **kwargs: authenticated_mobile_token(
         *args, **kwargs,

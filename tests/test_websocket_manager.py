@@ -76,10 +76,10 @@ def test_movie_subscription_events_are_filtered_per_connection():
     async def scenario():
         manager = WSManager(queue_size=4)
         member, admin, anonymous = Socket(), Socket(), Socket()
-        await manager.connect(member, movie_subscription_event=lambda payload: {
+        await manager.connect(member, subscription_event=lambda payload: {
             **payload, "movie_subscriptions": payload["movie_subscriptions"][:1],
         })
-        await manager.connect(admin, movie_subscription_event=lambda payload: payload)
+        await manager.connect(admin, subscription_event=lambda payload: payload)
         await manager.connect(anonymous)
         event = {"type": "movie_subscriptions_update", "movie_subscriptions": ["owned", "other"]}
         marker = {"type": "marker"}
