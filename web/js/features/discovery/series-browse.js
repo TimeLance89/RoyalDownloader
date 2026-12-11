@@ -101,7 +101,7 @@ export function createSeriesBrowse(root, {
     ++seriesState.browseRequestSeq;
     seriesState.loadingBrowse = false;
     if (!saved) {
-      await seriesBrowse("discover", 1);
+      await seriesBrowse("new", 1);
       return;
     }
     seriesState.browseMode = saved.browseMode;
@@ -283,7 +283,7 @@ export function createSeriesBrowse(root, {
       return;
     }
     if (seriesState.loadingBrowse) return;
-    seriesBrowse("discover", 1);
+    seriesBrowse("new", 1);
   }
 
   async function loadNextSeriesPage({ retry = false, reveal = false } = {}) {

@@ -60,3 +60,40 @@ def test_slow_client_is_closed_instead_of_dropping_structural_events():
     assert websocket.closed is not None
     assert websocket.closed[0] == 1013
     assert websocket not in manager.clients
+
+
+def test_movie_subscription_events_are_filtered_per_connection():
+    class Socket(FakeWebSocket):
+        def __init__(self):
+            super().__init__()
+            self.received_marker = asyncio.Event()
+
+        async def send_json(self, payload):
+            await super().send_json(payload)
+            if payload["type"] == "marker":
+                self.received_marker.set()
+
+    async def scenario():
+        manager = WSManager(queue_size=4)
+        member, admin, anonymous = Socket(), Socket(), Socket()
+        await manager.connect(member, movie_subscription_event=lambda payload: {
+            **payload, "movie_subscriptions": payload["movie_subscriptions"][:1],
+        })
+        await manager.connect(admin, movie_subscription_event=lambda payload: payload)
+        await manager.connect(anonymous)
+        event = {"type": "movie_subscriptions_update", "movie_subscriptions": ["owned", "other"]}
+        marker = {"type": "marker"}
+        try:
+            manager.publish(event)
+            manager.publish(marker)
+            await asyncio.wait_for(asyncio.gather(
+                *[socket.received_marker.wait() for socket in (member, admin, anonymous)]
+            ), timeout=2)
+            assert member.sent == [{**event, "movie_subscriptions": ["owned"]}, marker]
+            assert admin.sent == [event, marker]
+            assert anonymous.sent == [marker]
+        finally:
+            for socket in (member, admin, anonymous):
+                manager.disconnect(socket)
+
+    asyncio.run(scenario())

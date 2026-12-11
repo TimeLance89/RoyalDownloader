@@ -11,7 +11,7 @@ export function createMovieDetailsLoader({
   client = api, resolveAvailability = fetchMovieAvailability,
 }) {
   let scope = null;
-  async function selectFpRow(slug, initialItem = null) {
+  async function selectFpRow(slug, initialItem = null, trigger = null) {
     scope?.dispose();
     const owner = createScope();
     scope = owner;
@@ -48,7 +48,7 @@ export function createMovieDetailsLoader({
     movieState.metadataCache[slug] = metadata;
     trackDiscoveryPreference("movie", metadata, 0.8, "open");
     render();
-    openMediaModal("fp-detail-modal", findFpResultCard(slug));
+    openMediaModal("fp-detail-modal", trigger || findFpResultCard(slug));
     async function loadMetadata() {
       if (metadata.details_loaded) return;
       try {

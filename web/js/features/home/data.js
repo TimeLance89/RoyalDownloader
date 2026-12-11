@@ -14,7 +14,7 @@ export function createHomeData({
   onLoaded = () => {},
 }) {
   const data = { newMovies: [], topMovies: [], cinemaMovies: [], cinemaUpdatedAt: 0,
-    trendingSeries: [], newSeries: [],
+    trendingSeries: [], newSeries: [], latestSeries: [],
     discoveryMovies: [], discoverySeries: [], personalDiscoveries: [], personalDiscoveryDisabled: false, loading: true, refreshing: false };
   const cache = createHomeCache(data, getMovieMetadata, storage);
   let owner = createScope();
@@ -177,7 +177,9 @@ export function createHomeData({
         catalogUpdated = true;
       }
       if (secondary[1].status === "fulfilled" && secondary[1].value.results?.length) {
-        data.newSeries = secondary[1].value.results;
+        data.latestSeries = secondary[1].value.results;
+        data.newSeries = data.latestSeries;
+        syncSeriesCatalogFromHome({ fresh: true });
         catalogUpdated = true;
       }
       if (secondary[2].status === "fulfilled" && secondary[2].value.results?.length) {
@@ -196,6 +198,7 @@ export function createHomeData({
         catalogUpdated = true;
       }
       if (!data.topMovies.length) data.topMovies = data.newMovies.slice();
+
       if (!data.newSeries.length) data.newSeries = data.trendingSeries.slice();
 
       // Nur die tatsächlich sichtbaren Reihen erhalten vor dem ersten Aufbau
@@ -314,7 +317,7 @@ export function createHomeData({
     signal?.addEventListener("abort", abort, { once: true });
     try {
       if (signal?.aborted) throw new DOMException("Abgebrochen", "AbortError");
-      for (const key of ["newMovies", "topMovies", "cinemaMovies", "trendingSeries", "newSeries", "discoveryMovies", "discoverySeries"]) data[key] = [];
+      for (const key of ["newMovies", "topMovies", "cinemaMovies", "trendingSeries", "newSeries", "latestSeries", "discoveryMovies", "discoverySeries"]) data[key] = [];
       data.cinemaUpdatedAt = 0;
       const [movies, series, top, newSeries] = await Promise.all([
         catalog("movie", { mode: "new", page: 1 }, current.signal),
@@ -324,7 +327,8 @@ export function createHomeData({
       ]);
       if (!current.active) throw new DOMException("Abgebrochen", "AbortError");
       data.newMovies = movies.results || []; data.topMovies = top.results || [];
-      data.trendingSeries = series.results || []; data.newSeries = newSeries.results || [];
+      data.trendingSeries = series.results || []; data.latestSeries = newSeries.results || [];
+      data.newSeries = data.latestSeries;
       data.discoveryMovies = [...data.newMovies]; data.discoverySeries = [...data.newSeries];
       syncFpCatalogFromHome({ fresh: true }); syncSeriesCatalogFromHome({ fresh: true });
       const entries = homeArtworkEntriesInLayout();

@@ -23,6 +23,11 @@ import { createNotifications } from "../features/notifications/index.js";
 import { libraryCheckedLabel } from "../features/subscriptions/model.js";
 
 export function composeSubscriptions({ movieSubscriptions, movieSubscriptionRules, subscriptions, seriesState, artworkUrls, getCore, getDiscovery, getHome, getIntegrations, getProfile }) {
+  function openSubscribedMovie(entry, trigger) {
+    const slug = entry.source_slug || (entry.tmdb_id ? `tmdb:${entry.tmdb_id}` : entry.key);
+    return getDiscovery().movieActions.selectFpRow(slug, entry, trigger);
+  }
+
   const services = {
   subscriptionSummary: createSubscriptionSummary(document.getElementById("series-subscriptions-list"), document.getElementById("series-subscriptions-count"), {
         getItems: () => services.subscriptions.get().items, open: ((...args) => services.actions.openWatchlistEntry(...args)),
@@ -33,7 +38,8 @@ export function composeSubscriptions({ movieSubscriptions, movieSubscriptionRule
   movieSubscriptionRules,
   movieSubscriptionFor: (slug, movie) => movieSubscriptionFor(movieSubscriptions.get().items, slug, movie),
   movieSubscriptionView: createMovieSubscriptionsView(document.querySelector(".movie-subscriptions"), {
-        model: movieSubscriptions, subscriptionMonogram, open: movieSubscriptionRules.open,
+        model: movieSubscriptions, subscriptionMonogram, open: openSubscribedMovie,
+        coverCandidates: url => artworkUrls.coverThumbnailCandidates(url),
       }),
   subscriptions,
   subscriptionRules: createSubscriptionRules(document.getElementById("watch-mode-modal"), {
@@ -53,10 +59,24 @@ export function composeSubscriptions({ movieSubscriptions, movieSubscriptionRule
   notifications: createNotifications(document.querySelector(".bell-wrap"), {
         getUser: () => getProfile().auth.get().user,
         beforeOpen: () => getCore().actions.closeNavigationMenus(),
-        getSnapshot: subscriptions.get,
+        getSnapshot: () => {
+          const snapshot = subscriptions.get();
+          const owner = String(getProfile().auth.get().user?.id || "");
+          const receipts = movieSubscriptions.get().items
+            .filter(entry => owner && String(entry.requested_by_user_id || "") === owner && entry.first_downloaded_at)
+            .map(entry => ({
+              title: entry.title, backdrop_url: entry.cover_url, movie: entry,
+              base_slug: `movie:${entry.key}`, downloaded_count: 1,
+              last_downloaded_episode: { downloaded_at: entry.first_downloaded_at },
+            }));
+          return { ...snapshot, items: [...snapshot.items, ...receipts] };
+        },
         getSnapshotVersion: () => subscriptions.revision,
         check: subscriptions.check, onSnapshot: subscriptions.accept,
-        openEntry: slug => services.actions.openWatchlistEntry(slug), openLibrary: () => getCore().actions.switchTab("bibliothek"),
+        openEntry: (slug, movie) => movie
+          ? openSubscribedMovie(movie)
+          : services.actions.openWatchlistEntry(slug),
+        openLibrary: () => getCore().actions.switchTab("bibliothek"),
         coverUrl: url => artworkUrls.coverUrl(url), subscriptionMonogram, libraryCheckedLabel,
       })
   };

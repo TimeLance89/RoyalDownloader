@@ -150,6 +150,25 @@ def effective_scheme(connection) -> str:
     return "https" if explicit_https else direct
 
 
+def https_transport_allowed(connection) -> bool:
+    """Enforce real TLS when configured, allowing local health and desktop access."""
+    if not _truthy("ROYAL_REQUIRE_HTTPS"):
+        return True
+    direct = str(connection.url.scheme).casefold()
+    if direct in {"https", "wss"}:
+        return True
+    if is_trusted_proxy_peer(connection):
+        forwarded = _header(connection, "x-forwarded-proto").split(",", 1)[0].strip().casefold()
+        if forwarded:
+            return forwarded in {"https", "wss"}
+    peer = _peer_ip(connection)
+    host = _split_host_header(_header(connection, "host"))
+    return bool(
+        peer is not None and peer.is_loopback and host
+        and host[0] in {"localhost", "127.0.0.1", "::1"}
+    )
+
+
 def request_is_secure(connection) -> bool:
     return effective_scheme(connection) == "https"
 

@@ -52,7 +52,8 @@ export function createNotificationView(root, { getSnapshot, ui, coverUrl, subscr
     };
     if (openCount && !receiptsOnly) signal("new", `${openCount} ${openCount === 1 ? "Folge offen" : "Folgen offen"}`);
     if (queuedCount && !receiptsOnly) signal("queued", `${queuedCount} im Downloadplan`);
-    if (downloadedCount) signal("downloaded", `${downloadedCount} ${downloadedCount === 1 ? "Folge geladen" : "Folgen geladen"}`);
+    if (downloadedCount && entry.movie) signal("downloaded", "Film geladen");
+    else if (downloadedCount) signal("downloaded", `${downloadedCount} ${downloadedCount === 1 ? "Folge geladen" : "Folgen geladen"}`);
     if (hasIssue && !receiptsOnly) signal("issue", "Problem");
     copy.append(title, meta, signals);
     const arrow = document.createElement("span");
@@ -61,7 +62,7 @@ export function createNotificationView(root, { getSnapshot, ui, coverUrl, subscr
     open.append(art, copy, arrow);
     rows.listen(open, "click", () => {
       closeNotifDropdown();
-      openWatchlistEntry(entry.base_slug);
+      openWatchlistEntry(entry.base_slug, entry.movie);
     });
     row.appendChild(open);
 
@@ -105,7 +106,10 @@ export function createNotificationView(root, { getSnapshot, ui, coverUrl, subscr
       read.disabled = Boolean(ui.reading);
       rows.listen(read, "click", async () => {
         read.disabled = true;
-        try { await markNotificationDownloadsRead(entry); }
+        try {
+          if (entry.movie) await dismiss([item.key]);
+          else await markNotificationDownloadsRead(entry);
+        }
         finally { read.disabled = false; }
       });
       actions.appendChild(read);
@@ -152,7 +156,7 @@ export function createNotificationView(root, { getSnapshot, ui, coverUrl, subscr
         all: ["Keine aktuellen Meldungen", "Neue Funde, Downloads und Probleme erscheinen hier."],
         new: ["Keine offenen Folgen", "Zurzeit ist keine Folge zur Auswahl offen."],
         queued: ["Keine geplanten Downloads", "Keine Abo-Folge steht im Downloadplan."],
-        downloaded: ["Keine ungelesenen Downloads", "Geladene Folgen wurden bereits bestätigt."],
+        downloaded: ["Keine ungelesenen Downloads", "Geladene Filme und Folgen wurden bereits bestätigt."],
         issue: ["Keine Probleme gemeldet", "Aktuell liegt kein Abo-Fehler vor."],
       }[filter];
       seal.textContent = "✓";

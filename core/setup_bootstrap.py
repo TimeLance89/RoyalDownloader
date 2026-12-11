@@ -8,11 +8,14 @@ announced in the server/container log, never returned by the HTTP API.
 
 from __future__ import annotations
 
+import csv
 import hmac
 import json
 import logging
 import os
+import re
 import secrets
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -70,20 +73,39 @@ def _configured_token() -> str:
     return _read_secret_file(os.environ.get("ROYAL_SETUP_TOKEN_FILE", ""))
 
 
+def _restrict_token_permissions(path: Path) -> None:
+    if os.name != "nt":
+        path.chmod(0o600)
+        return
+
+    system_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    identity = subprocess.run(
+        [str(system_dir / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    sid = next(csv.reader(identity.stdout.strip().splitlines()))[1]
+    if not re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+", sid):
+        raise OSError("Windows-Konto für die Setup-Datei konnte nicht bestimmt werden")
+    subprocess.run(
+        [
+            str(system_dir / "icacls.exe"), str(path), "/inheritance:r", "/grant:r",
+            f"*{sid}:F", "*S-1-5-18:F", "*S-1-5-32-544:F",
+        ],
+        capture_output=True, timeout=10, check=True,
+    )
+
+
 def _load_persisted_token() -> str:
     path = _token_file()
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
             return ""
+        _restrict_token_permissions(path)
         payload = json.loads(path.read_text(encoding="utf-8"))
         token = str(payload.get("token") or "") if isinstance(payload, dict) else ""
         if TOKEN_MIN_LENGTH <= len(token) <= TOKEN_MAX_LENGTH:
-            try:
-                path.chmod(0o600)
-            except OSError:
-                pass
             return token
-    except (OSError, ValueError, TypeError, UnicodeError):
+    except (OSError, ValueError, TypeError, UnicodeError, subprocess.SubprocessError):
         return ""
     return ""
 
@@ -96,14 +118,11 @@ def _write_persisted_token(token: str) -> None:
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            _restrict_token_permissions(temporary)
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
     except Exception:
         try:
             temporary.unlink(missing_ok=True)

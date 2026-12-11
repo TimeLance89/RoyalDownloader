@@ -229,7 +229,7 @@ test('permanent request errors are not retried',async()=>{
 });
 
 
-test('series catalog seeds only one 32-card page from the warmed Home reservoir', () => {
+test('series catalog starts with one page of newest series, independent of discovery', () => {
   const reservoir = Array.from({ length: 220 }, (_, index) => ({
     base_slug: `series-${index}`,
     title: `Series ${index}`,
@@ -243,7 +243,7 @@ test('series catalog seeds only one 32-card page from the warmed Home reservoir'
     movieState: { results: [], metadataCache: {} },
     seriesState,
     getActiveTab: () => 'serien',
-    getHomeData: () => ({ newMovies: [], discoverySeries: reservoir }),
+    getHomeData: () => ({ newMovies: [], latestSeries: reservoir, discoverySeries: [{ base_slug: 'popular' }] }),
     mergeFpMetadata: (_old, value) => value,
     fpMetadataPreloadItems: () => [],
     preloadTmdbMetadata() {},
@@ -258,6 +258,7 @@ test('series catalog seeds only one 32-card page from the warmed Home reservoir'
   });
 
   assert.equal(seed.series(), true);
+  assert.equal(seriesState.browseMode, 'new');
   assert.equal(seriesState.results.length, 32);
   assert.equal(seriesState.results[0].base_slug, 'series-0');
   assert.equal(seriesState.results.at(-1).base_slug, 'series-31');

@@ -37,12 +37,13 @@ _LEGACY_ID_SUFFIX_RE = re.compile(r"~[0-9a-f]{8}(?:-\d+)?$", re.IGNORECASE)
 _MEDIA_EXTENSION_RE = re.compile(r"\.(?:mp4|mkv|webm|avi|mov|m4v)$", re.IGNORECASE)
 _SOURCE_SUFFIX_RE = re.compile(r"\s*\[[^\]]+\]\s*$")
 _TRAILING_YEAR_RE = re.compile(r"\s*[\(\[]?(?:19|20)\d{2}[\)\]]?\s*$")
-_QUALITY_SUFFIX_RE = re.compile(
-    r"(?:[. _-]+(?:2160p|1080p|720p|576p|480p|4k|uhd|full[. _-]*hd|"
-    r"bluray|blu[. _-]*ray|web[. _-]*dl|webrip|hdr|dv|dolby(?:vision|sr)?|"
-    r"x26[45]|h26[45]|hevc|av1|remux))+$",
-    re.IGNORECASE,
-)
+_QUALITY_WORDS = frozenset({
+    "2160p", "1080p", "720p", "576p", "480p", "4k", "uhd", "fullhd",
+    "bluray", "webdl", "webrip", "hdr", "dv", "dolby", "dolbyvision",
+    "dolbysr", "x264", "x265", "h264", "h265", "hevc", "av1", "remux",
+})
+_QUALITY_PAIRS = {("full", "hd"), ("blu", "ray"), ("web", "dl")}
+_TITLE_WORD_RE = re.compile(r"[^. _-]+")
 _INVALID_FILENAME_CHARS = set('\\/:*?"<>|')
 _WINDOWS_RESERVED_NAMES = {
     "con", "prn", "aux", "nul",
@@ -79,11 +80,26 @@ def strip_legacy_identity_suffix(value: str) -> str:
     return _LEGACY_ID_SUFFIX_RE.sub("", text).rstrip(" ._-~")
 
 
+def _strip_quality_suffix(text: str) -> str:
+    words = list(_TITLE_WORD_RE.finditer(text))
+    end = len(words)
+    while end > 1:
+        last = words[end - 1].group().casefold()
+        previous = words[end - 2].group().casefold()
+        if end > 2 and (previous, last) in _QUALITY_PAIRS:
+            end -= 2
+        elif last in _QUALITY_WORDS:
+            end -= 1
+        else:
+            break
+    return text[:words[end - 1].end()] if end < len(words) else text
+
+
 def normalize_media_identity_title(value: str) -> str:
     """Stable comparison key for provider, TMDB, Jellyfin, and legacy paths."""
     text = strip_legacy_identity_suffix(value)
     text = _SOURCE_SUFFIX_RE.sub("", text)
-    text = _QUALITY_SUFFIX_RE.sub("", text)
+    text = _strip_quality_suffix(text)
     text = _TRAILING_YEAR_RE.sub("", text)
     ascii_text = (
         unicodedata.normalize("NFKD", text)

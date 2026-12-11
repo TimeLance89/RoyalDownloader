@@ -45,6 +45,7 @@ class WSManager:
         ws: WebSocket,
         initial_payload: dict | None = None,
         initial_payload_factory: Callable[[], dict] | None = None,
+        movie_subscription_event: Callable[[dict], dict | None] | None = None,
     ):
         await ws.accept()
         client = _WSClient(ws, self.queue_size)
@@ -55,7 +56,7 @@ class WSManager:
             if initial_payload_factory is not None:
                 initial_payload = await run_in_threadpool(initial_payload_factory)
             if not client.closing:
-                client.sender_task = asyncio.create_task(self._sender(client, initial_payload))
+                client.sender_task = asyncio.create_task(self._sender(client, initial_payload, movie_subscription_event))
         except BaseException:
             self.disconnect(ws)
             raise
@@ -73,12 +74,21 @@ class WSManager:
             if task is not None and task is not current and not task.done():
                 task.cancel()
 
-    async def _sender(self, client: _WSClient, initial_payload: dict | None = None):
+    async def _sender(
+        self, client: _WSClient, initial_payload: dict | None,
+        movie_subscription_event: Callable[[dict], dict | None] | None,
+    ):
         try:
             if initial_payload is not None:
                 await client.websocket.send_json(initial_payload)
             while True:
                 payload = await client.queue.get()
+                if payload.get("type") == "movie_subscriptions_update":
+                    if movie_subscription_event is None:
+                        continue
+                    payload = await run_in_threadpool(movie_subscription_event, payload)
+                    if payload is None:
+                        continue
                 await client.websocket.send_json(payload)
         except asyncio.CancelledError:
             raise
