@@ -303,6 +303,61 @@ def test_continue_watching_groups_latest_series_activity_and_ignores_finished(ho
     assert ids() == [film["Id"], after_completion["Id"], different_series["Id"]]
 
 
+def test_continue_watching_offers_next_episode_after_finished_series_activity(household, monkeypatch):
+    e = household
+    ticks_per_second = 10_000_000
+
+    def episode(item, series, number, day, seconds, *, played=False, name="Sailor"):
+        return {
+            "Id": f"{item:032x}", "Type": "Episode", "Name": f"Episode {number}",
+            "SeriesName": name, "SeriesId": f"{series:032x}",
+            "ParentIndexNumber": 1, "IndexNumber": number, "RunTimeTicks": 24 * 60 * ticks_per_second,
+            "UserData": {"PlaybackPositionTicks": seconds * ticks_per_second, "Played": played,
+                         "LastPlayedDate": f"2026-12-{day:02d}T18:00:00Z" if day else None},
+        }
+
+    stale = episode(41, 200, 2, 3, 600)
+    finished = episode(42, 200, 7, 9, 0, played=True)
+    following = episode(43, 200, 8, 0, 0)
+    credits = episode(44, 201, 4, 8, 1300, name="Credits")
+    after_credits = episode(45, 201, 5, 0, 0, name="Credits")
+    only_history = episode(46, 202, 1, 7, 0, played=True, name="History")
+    history_next = episode(47, 202, 2, 0, 0, name="History")
+    stale_next_up = episode(48, 201, 3, 0, 0, name="Credits")
+    lookups = []
+
+    def read(base_url, key, path, params, **kwargs):
+        if path == "/UserItems/Resume":
+            return {"Items": [stale, credits]}
+        if path == "/Items" and params.get("Filters") == "IsPlayed":
+            return {"Items": [finished, only_history]}
+        if path == "/Shows/NextUp":
+            assert params["EnableResumable"] == "false" and kwargs["timeout"] < 5
+            return {"Items": [following, stale_next_up, history_next]}
+        if path.startswith("/Shows/") and path.endswith("/Episodes"):
+            lookups.append((path, params["StartItemId"]))
+            return {"Items": [credits, after_credits]}
+        if path == "/Items" and params.get("Ids") == following["Id"]:
+            return {"Items": [following]}
+        return e.read(base_url, key, path, params, **kwargs)
+
+    monkeypatch.setattr("api.api_movie_playback_router._jellyfin_json", read)
+    rail = f"{BASE}/continue-watching"
+    response = e.clients["a"].get(rail)
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == [following["Id"], after_credits["Id"], history_next["Id"]]
+    assert all(item["next_up"] and item["position_ticks"] == 0 for item in items)
+    assert lookups == [(f"/Shows/{201:032x}/Episodes", credits["Id"])]
+
+    hidden = e.clients["a"].post(f"{rail}/{following['Id']}/action", json={
+        "profile_id": A, "generation": 7, "action": "hide",
+    })
+    assert hidden.status_code == 200
+    assert [item["id"] for item in e.clients["a"].get(rail).json()["items"]] == [
+        after_credits["Id"], history_next["Id"]]
+
+
 @pytest.mark.parametrize('role', ['admin', 'member'])
 def test_enabled_roles_can_play_but_configuration_stays_admin_only(household, role):
     e = household; e.users['a']['role'] = role

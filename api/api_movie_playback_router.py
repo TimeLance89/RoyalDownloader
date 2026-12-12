@@ -28,6 +28,7 @@ TICKS_PER_SECOND = 10_000_000
 MAX_POSITION_TICKS = 24 * 60 * 60 * TICKS_PER_SECOND
 RESUME_LIMIT = 30
 RESUME_SCAN_LIMIT = 120
+NEXT_EPISODE_LOOKUPS = 8
 UNKNOWN_PLAYED_DATE = datetime.min.replace(tzinfo=UTC)
 RESUME_TYPES = {"Movie", "Episode"}
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif"}
@@ -183,19 +184,63 @@ def _episode_activity(item):
             episode if type(episode) is int else -1)
 
 
-def _continue_cards(items, played_items, hidden):
+def _episode_order(item):
+    season, episode = item.get("ParentIndexNumber"), item.get("IndexNumber")
+    if type(season) is not int or type(episode) is not int:
+        return None
+    return season, episode
+
+
+def _available(item):
+    return item.get("LocationType") not in {"Virtual", "Offline"}
+
+
+def _next_up_by_series(next_up):
+    result = {}
+    for item in next_up:
+        series_id = _resume_series_id(item)
+        if series_id and series_id not in result and _available(item):
+            result[series_id] = item
+    return result
+
+
+def _next_episode_card(finished, candidate, hidden):
+    """Offer the following episode once the newest activity of a series is finished."""
+    if not candidate or not _available(candidate) or candidate.get("Id") == finished.get("Id"):
+        return None
+    before, after = _episode_order(finished), _episode_order(candidate)
+    if before and after and after <= before:
+        return None
+    if (candidate.get("UserData") or {}).get("Played") is True:
+        return None
+    card = _resume_card(candidate, resumable_only=False)
+    if not card or card["played"] or hidden.get(card["id"]) == _resume_stamp(candidate):
+        return None
+    return card | {"next_up": True}
+
+
+def _continue_cards(items, played_items, hidden, next_up=(), next_episode=None):
+    """Build the rail: one slot per series, owned by its newest activity.
+
+    An unfinished newest episode is resumed; a finished one is replaced by the next
+    episode so a series being watched never silently drops out of the rail.
+    """
+    entries = []
+    for item in items:
+        if _available(item):
+            entries.append((_episode_activity(item), 0, item))
     finished_by_series = {}
     for item in played_items:
         series_id = _resume_series_id(item)
         if series_id and (item.get("UserData") or {}).get("Played") is True:
             activity = _episode_activity(item)
-            if series_id not in finished_by_series or activity > finished_by_series[series_id]:
-                finished_by_series[series_id] = activity
+            if series_id not in finished_by_series or activity > finished_by_series[series_id][0]:
+                finished_by_series[series_id] = (activity, item)
+    entries.extend((activity, 1, item) for activity, item in finished_by_series.values())
+    following = _next_up_by_series(next_up)
 
     groups, cards = set(), []
-    for item in sorted(items, key=_last_played, reverse=True):
-        if item.get("LocationType") in {"Virtual", "Offline"}:
-            continue
+    for _, _, item in sorted(entries, key=lambda entry: entry[:2], reverse=True):
         card = _resume_card(item, resumable_only=False)
         if not card or not (card["position_ticks"] or card["played"]):
             continue
@@ -203,12 +248,17 @@ def _continue_cards(items, played_items, hidden):
         group = ("series", series_id) if series_id else ("item", card["id"])
         if group in groups:
             continue
-        groups.add(group)
-        finished = finished_by_series.get(series_id)
-        if finished and finished >= _episode_activity(item):
-            continue
         # The newest activity owns the slot even when completed or hidden.
-        if card["position_ticks"] and hidden.get(card["id"]) != _resume_stamp(item):
+        groups.add(group)
+        if card["played"]:
+            if series_id:
+                candidate = following.get(series_id)
+                card = _next_episode_card(item, candidate, hidden)
+                if card is None and next_episode is not None:
+                    card = _next_episode_card(item, next_episode(series_id, item), hidden)
+                if card:
+                    cards.append(card)
+        elif hidden.get(card["id"]) != _resume_stamp(item):
             cards.append(card)
         if len(cards) >= RESUME_LIMIT:
             break
@@ -490,25 +540,47 @@ def create_movie_playback_router(backend, administrator=None):
         })
         items = [item for item in (result.get("Items") or [])[:RESUME_SCAN_LIMIT] if isinstance(item, dict)]
         access.assert_current(request)
-        played_items = []
-        if any(_resume_series_id(item) for item in items):
+
+        def optional_items(endpoint, params):
             try:
-                history = _jellyfin_json(base_url, config["api_key"], "/Items", {
-                    "UserId": profile_id, "IncludeItemTypes": "Episode", "Recursive": "true",
-                    "Filters": "IsPlayed", "SortBy": "DatePlayed", "SortOrder": "Descending",
-                    "EnableUserData": "true", "EnableImages": "false", "EnableTotalRecordCount": "false",
-                    "Limit": RESUME_SCAN_LIMIT,
-                }, timeout=1.5)
+                found = _jellyfin_json(base_url, config["api_key"], endpoint, params, timeout=1.5)
             except HTTPException as error:
                 if error.status_code not in (404, 502, 503):
                     raise
-            else:
-                played_items = [item for item in (history.get("Items") or [])[:RESUME_SCAN_LIMIT]
-                                if isinstance(item, dict)]
+                return []
+            return [item for item in (found.get("Items") or [])[:RESUME_SCAN_LIMIT] if isinstance(item, dict)]
+
+        images = {"ImageTypeLimit": 1, "EnableImageTypes": "Primary,Backdrop"}
+        played_items = optional_items("/Items", {
+            "UserId": profile_id, "IncludeItemTypes": "Episode", "Recursive": "true",
+            "Filters": "IsPlayed", "SortBy": "DatePlayed", "SortOrder": "Descending",
+            "EnableUserData": "true", "EnableImages": "false", "EnableTotalRecordCount": "false",
+            "Limit": RESUME_SCAN_LIMIT,
+        })
+        next_up = optional_items("/Shows/NextUp", {
+            "UserId": profile_id, "Limit": RESUME_SCAN_LIMIT, "EnableUserData": "true",
+            "EnableResumable": "false", "EnableRewatching": "false", "DisableFirstEpisode": "true",
+            "EnableTotalRecordCount": "false", **images,
+        }) if played_items else []
+        lookups = [NEXT_EPISODE_LOOKUPS]
+
+        def next_episode(series_id, finished):
+            # Jellyfin's NextUp follows the last episode flagged as played; credit-tail
+            # bookmarks are not flagged, so look the following episode up directly.
+            if lookups[0] <= 0:
+                return None
+            lookups[0] -= 1
+            following = optional_items(f"/Shows/{series_id}/Episodes", {
+                "UserId": profile_id, "StartItemId": finished.get("Id", ""), "Limit": 3,
+                "EnableUserData": "true", "IsMissing": "false", **images,
+            })
+            return next((item for item in following if item.get("Id") != finished.get("Id")), None)
+
         access.assert_current(request)
         hidden = read_hidden(resume_path(request, base_url, profile_id))
-        return {"items": _continue_cards(items, played_items, hidden),
-                "generation": generation, "profile_id": profile_id}
+        cards = _continue_cards(items, played_items, hidden, next_up, next_episode)
+        access.assert_current(request)
+        return {"items": cards, "generation": generation, "profile_id": profile_id}
 
     @router.post("/api/media-center/continue-watching/{item_id}/action")
     def resume_action(request: Request, item_id: UUID, body: ResumeAction):
@@ -546,7 +618,8 @@ def create_movie_playback_router(backend, administrator=None):
                 del undo_actions[body.undo_token]
                 return {}
 
-            if not _resume_card(item):
+            card = _resume_card(item, resumable_only=False)
+            if not card or card["played"]:
                 raise HTTPException(409, "Dieser Inhalt steht nicht mehr unter Weiterschauen.")
             previous = None
             if body.action == "hide":
