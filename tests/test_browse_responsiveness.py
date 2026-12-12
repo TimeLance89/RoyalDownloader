@@ -53,6 +53,7 @@ def test_library_snapshots_do_not_stop_health(monkeypatch, route, builder):
     read, entered, release = blocked_reader()
     monkeypatch.setattr(library, builder, read)
     monkeypatch.setattr(library, "_movie_subscription_viewer", lambda _request: {"role": "admin"})
+    monkeypatch.setattr(library, "watchlist_viewer", lambda _request: "test-profile")
     monkeypatch.setattr(library, "hydrate_watchlist_artwork", lambda: None)
     monkeypatch.setattr(library, "broadcast", lambda *_: None)
     # Only the HTTP reader may trip the gate; the unrelated hydration thread

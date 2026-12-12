@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from api.interactive_work import run_browse_work as run_in_threadpool
 from application_services.series_detail_work import SeriesDetailWork, SeriesDetailsBusy
+from application_services.watchlist_profiles import owns_watchlist_entry, series_details_for_viewer, watchlist_viewer
 
 from starlette.responses import JSONResponse
 
@@ -946,7 +947,7 @@ async def api_tmdb_series(body: SeriesMetadataBody):
 @router.get("/api/v1/series")
 @router.get("/api/series")
 async def api_series(mode: str = "search", query: str = "", letter: str = "", page: int = 1,
-                     received: Annotated[int | None, Query(ge=0, le=32)] = None):
+                     received: Annotated[int | None, Query(ge=0, le=32)] = None, request: Request = None):
     if page < 1 or page > SERIES_MAX_GLOBAL_PAGE:
         raise HTTPException(400, f"Seite muss zwischen 1 und {SERIES_MAX_GLOBAL_PAGE} liegen.")
 
@@ -1018,6 +1019,10 @@ async def api_series(mode: str = "search", query: str = "", letter: str = "", pa
                     if matches is not None:
                         item["in_jellyfin"] = bool(matches)
                         item["jellyfin_status"] = "owned" if matches else "missing"
+        if data.get("direct_series") is not None:
+            data = {**data, "direct_series": series_details_for_viewer(
+                data["direct_series"], watchlist_viewer(request, required=False),
+            )}
         return data, results
 
     data, results = await run_in_threadpool(_catalog_with_library)
@@ -1201,15 +1206,16 @@ async def api_release_check(body: ReleaseCheckBody):
 
 @router.get("/api/v1/series-calendar")
 @router.get("/api/series-calendar")
-async def api_series_calendar(refresh: bool = False):
+async def api_series_calendar(refresh: bool = False, request: Request = None):
     """Persistenter SerienStream-Sendeplan ohne Abhängigkeit von Provider-Sessions."""
     def _work():
         payload = get_series_calendar_service().get(force=refresh)
-        subscribed_slugs = {
-            str(item.get("base_slug") or "")
-            for item in state.watchlist
-            if isinstance(item, dict)
-        }
+        user_id = watchlist_viewer(request, required=False)
+        with state.watchlist_lock:
+            subscribed_slugs = {
+                str(item.get("base_slug") or "") for item in state.watchlist
+                if isinstance(item, dict) and owns_watchlist_entry(item, user_id)
+            }
         days = []
         for day in payload.get("days", []):
             entries = [
@@ -1236,7 +1242,7 @@ async def api_series_jellyfin_status(body: SeriesJellyfinStatusBody):
 
 @router.post("/api/v1/series/monster-tmdb-load")
 @router.post("/api/series/monster-tmdb-load")
-async def api_monster_tmdb_series_load(body: MonsterSeriesLoadBody):
+async def api_monster_tmdb_series_load(body: MonsterSeriesLoadBody, request: Request = None):
     item = monster_tmdb_series(body.tmdb_id)
     if item is None:
         raise HTTPException(404, "Unbekannte Monster-TMDB-Serie.")
@@ -1371,12 +1377,14 @@ async def api_monster_tmdb_series_load(body: MonsterSeriesLoadBody):
             502,
             f"Monster Staffel {item.source_season} konnte bei Serienstream nicht geladen werden.",
         )
-    return payload
+    return await run_in_threadpool(
+        lambda: series_details_for_viewer(payload, watchlist_viewer(request, required=False)),
+    )
 
 
 @router.post("/api/v1/series/load")
 @router.post("/api/series/load")
-async def api_series_load(body: SeriesLoadBody):
+async def api_series_load(body: SeriesLoadBody, request: Request = None):
     def _work():
         series = state.series_cache.get(body.base_slug) if body.base_slug else None
         source_refresh_failed = False
@@ -1435,7 +1443,9 @@ async def api_series_load(body: SeriesLoadBody):
         )
     if series is None:
         raise HTTPException(404, "Serie nicht gefunden.")
-    return payload
+    return await run_in_threadpool(
+        lambda: series_details_for_viewer(payload, watchlist_viewer(request, required=False)),
+    )
 
 
 def _check_serienstream_episode_cooldown() -> None:

@@ -1,8 +1,9 @@
 """Read-only people discovery. Downloads continue through the regular queue."""
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from api.interactive_work import run_browse_work as run_in_threadpool
 from application_services.people_series import resolve_person_series
+from application_services.watchlist_profiles import series_details_for_viewer, watchlist_viewer
 
 
 def create_people_router(get_client, *, enrich_series=None):
@@ -34,7 +35,7 @@ def create_people_router(get_client, *, enrich_series=None):
 
     @router.get("/api/v1/people/series/{tmdb_id}")
     @router.get("/api/people/series/{tmdb_id}")
-    async def series_credit(tmdb_id: int, refresh_jellyfin: bool = False, defer_checks: bool = True, progressive: bool = False):
+    async def series_credit(tmdb_id: int, request: Request, refresh_jellyfin: bool = False, defer_checks: bool = True, progressive: bool = False):
         if tmdb_id <= 0:
             raise HTTPException(400, "Ungültige Serie.")
         tmdb = await run_in_threadpool(client)
@@ -67,6 +68,8 @@ def create_people_router(get_client, *, enrich_series=None):
                                        work, progressive=True))
         if payload is None:
             raise HTTPException(404, "Für diese Serie wurde keine passende Quelle gefunden.")
-        return payload
+        return await run_in_threadpool(
+            lambda: series_details_for_viewer(payload, watchlist_viewer(request, required=False)),
+        )
 
     return router
