@@ -199,7 +199,26 @@ def http_user(request) -> dict | None:
     user = current_user(request.headers, request.cookies, touch=False)
     if user or request.url.path.startswith("/api/v1/"):
         return user
+    legacy = _legacy_session_owner(request.cookies)
+    if legacy:
+        return legacy
     return _basic_user(request.headers.get("authorization", ""), client_key(request))
+
+
+def _legacy_session_owner(cookies) -> dict | None:
+    """Pre-household web sessions were only ever issued to the single legacy admin.
+
+    They stay valid after the multi-user migration but carry no owner, so the
+    administrator check would otherwise reject the very account that created
+    them (e.g. the in-app updater answering "Administratorrechte erforderlich").
+    """
+    token = authenticated_web_token(cookies, touch=False)
+    if not token or _runtime_dependencies().session_store.user_id(token, touch=False):
+        return None
+    user = _session_users().get("admin-legacy")
+    if user and user.get("enabled") and user.get("role") == "admin" and not user.get("setup_required"):
+        return user
+    return None
 
 
 def _bearer_token(headers) -> str:
