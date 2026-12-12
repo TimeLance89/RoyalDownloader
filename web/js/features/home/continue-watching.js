@@ -31,7 +31,9 @@ export function createContinueWatching(section, { openItem, openDetails, updateN
     const button = create("button", "continue-card");
     button.type = "button";
     button.dataset.continueItem = item.id;
-    button.setAttribute("aria-label", `${item.title}${item.kind === "episode" ? `, ${subtitle}` : ""} bei ${time} weiterschauen`);
+    button.setAttribute("aria-label", item.next_up
+      ? `${item.title}, ${subtitle} als nächste Folge ansehen`
+      : `${item.title}${item.kind === "episode" ? `, ${subtitle}` : ""} bei ${time} weiterschauen`);
 
     const art = create("span", "continue-card-art");
     if (item.has_image) {
@@ -43,10 +45,10 @@ export function createContinueWatching(section, { openItem, openDetails, updateN
       image.addEventListener("error", () => image.remove(), { once: true });
       art.append(image);
     }
-    const resume = create("span", "continue-card-resume", `▶  ${time}`);
+    const resume = create("span", "continue-card-resume", item.next_up ? "▶  Nächste Folge" : `▶  ${time}`);
     resume.setAttribute("aria-hidden", "true");
     art.append(resume);
-    if (item.duration_ticks > 0) {
+    if (item.duration_ticks > 0 && !item.next_up) {
       const line = create("span", "continue-card-progress");
       line.style.setProperty("--continue-played", `${Math.min(100, 100 * item.position_ticks / item.duration_ticks)}%`);
       line.setAttribute("aria-hidden", "true");
