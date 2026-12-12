@@ -14,6 +14,7 @@ MAX_HOSTERS = 64
 MAX_CANARIES = 8
 CANARY_TTL = 7 * 86400
 MAX_SAMPLES = 1024
+RUNTIME_OUTAGE_STATES = {"broken", "offline", "blocked"}
 
 
 def metrics(samples, now, days=1, buckets=None):
@@ -54,6 +55,10 @@ def health(samples):
     return "unknown"
 
 
+def runtime_health(samples, now):
+    return health(row for row in samples if 0 <= now - row["timestamp"] < 86400)
+
+
 def source_health(name, entry, now):
     """Active evidence cannot claim capabilities that its HTTP path never tested."""
     runtime = [row for row in entry.get("samples", []) if 0 <= now - row["timestamp"] < 86400]
@@ -65,7 +70,7 @@ def source_health(name, entry, now):
     partial = len(complete) < len(probes)
     # Actual failures of independent production resolves remain authoritative.
     real_state = health(runtime)
-    if real_state in {"broken", "offline", "blocked", "needs_attention"}:
+    if real_state in RUNTIME_OUTAGE_STATES or real_state == "needs_attention":
         return real_state
     state = health(sorted([*runtime, *complete], key=lambda row: row["timestamp"]))
     return "degraded" if state == "unknown" and partial else state
@@ -177,6 +182,13 @@ class HosterMonitor:
                     self.owner._notify(key, "repair_rolled_back", "hoster")
             if state != entry.get("diagnosis") and state in {"broken", "offline", "blocked", "healthy"}:
                 self.owner._notify(key, state, "hoster")
+            runtime_state = runtime_health(samples, now)
+            self.owner.watchdog.result(
+                key, kind="hoster",
+                confirmed_failure=runtime_state in RUNTIME_OUTAGE_STATES
+                and not entry.get("watchdog", {}).get("incident"),
+                recovered=ok and runtime_state == "healthy",
+            )
 
     def seed(self, name, url, provider="", proven=False, media_signature=""):
         if not valid_source_link(url) or len(url) > 8192:
@@ -264,6 +276,8 @@ class HosterMonitor:
             "removed", "recognition_only", "browser_fallback_required", "runtime_validation_required", "budget_exhausted"
         } and (row.get("ok") or row.get("probe_complete", False))]
         self.owner.watchdog.result(key, kind="hoster",
+                                   confirmed_failure=runtime_health(previous.get("samples", []), self.clock())
+                                   in RUNTIME_OUTAGE_STATES and not previous.get("watchdog", {}).get("incident"),
                                    failed=bool(meaningful) and not any(row.get("ok") for row in meaningful),
                                    recovered=state == "healthy" and sum(bool(row.get("ok")) for row in meaningful) >= 3)
         diagnosis = self.store.entry(key, ("diagnosis",)).get("diagnosis", "unknown")

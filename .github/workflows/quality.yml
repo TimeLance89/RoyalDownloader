@@ -619,6 +619,55 @@ jobs:
               runtime.close()
           '
 
+      - name: Smoke-test sandboxed VOE browser from Docker Compose
+        if: ${{ steps.change-scope.outputs.backend == 'true' }}
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          project="royal-voe-quality-${GITHUB_RUN_ID}"
+          cleanup_voe() {
+            docker compose -p "$project" logs royal-voe-browser >&2 || true
+            docker compose -p "$project" down >/dev/null 2>&1 || true
+          }
+          trap cleanup_voe EXIT
+          docker tag royal-downloader:quality seriendownloader:latest
+          docker compose -p "$project" up --no-build --pull never --wait --wait-timeout 60 royal-voe-browser
+          docker run --rm -i \
+            --network "${project}_voe_browser_isolation" \
+            --env ROYAL_VOE_BROWSER_CDP_URL=http://royal-voe-browser:9222 \
+            --entrypoint python royal-downloader:quality - <<'PY'
+          import asyncio
+          from media.extractor import VOEBrowserPool
+          from nodriver import cdp
+
+
+          async def main():
+              pool = VOEBrowserPool()
+              browser = await pool._async_browser_start()
+              try:
+                  tab = await browser.get("chrome://sandbox", new_tab=True)
+                  try:
+                      for _ in range(25):
+                          status = await tab.evaluate("document.body.innerText")
+                          if status and "adequately sandboxed" in status.lower():
+                              break
+                          await asyncio.sleep(0.2)
+                      else:
+                          raise AssertionError(f"Chromium sandbox inactive: {status!r}")
+                      navigation = await tab.send(
+                          cdp.page.navigate("http://127.0.0.1:9223/json/version")
+                      )
+                      assert "ERR_" in str(navigation), navigation
+                  finally:
+                      await tab.close()
+                  assert await pool._async_extract_inner("about:blank", 1) is None
+              finally:
+                  assert await pool._async_browser_stop()
+
+
+          asyncio.run(main())
+          PY
+
       - name: Smoke-test fail-closed read-only container startup
         if: ${{ steps.change-scope.outputs.backend == 'true' }}
         shell: bash
