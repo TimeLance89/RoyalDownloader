@@ -24,7 +24,11 @@ from integrations.jellyfin_client import JellyfinClient, track_rd_movie_stream
 from integrations.jellyfin_permissions import JellyfinPermissionError, require_jellyfin_item
 from integrations.media_center import validate_server_url
 
-MAX_POSITION_TICKS = 24 * 60 * 60 * 10_000_000
+TICKS_PER_SECOND = 10_000_000
+MAX_POSITION_TICKS = 24 * 60 * 60 * TICKS_PER_SECOND
+RESUME_LIMIT = 30
+RESUME_SCAN_LIMIT = 120
+UNKNOWN_PLAYED_DATE = datetime.min.replace(tzinfo=UTC)
 RESUME_TYPES = {"Movie", "Episode"}
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif"}
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
@@ -95,10 +99,10 @@ class MovieStream(StreamingResponse):
                 self.upstream.close()
 
 
-def _jellyfin_json(base_url, key, endpoint, params):
+def _jellyfin_json(base_url, key, endpoint, params, *, timeout=5):
     try:
         with requests.get(f"{base_url}{endpoint}", params=params,
-                          headers=jellyfin_auth_headers(key), timeout=5,
+                          headers=jellyfin_auth_headers(key), timeout=timeout,
                           allow_redirects=False) as response:
             if response.status_code == 200:
                 result = response.json()
@@ -117,6 +121,18 @@ def _jellyfin_json(base_url, key, endpoint, params):
     raise HTTPException(502, "Jellyfin konnte die Wiedergabedaten nicht liefern.")
 
 
+def _played_to_end(item, position, duration):
+    if (item.get("UserData") or {}).get("Played") is True:
+        return True
+    if duration <= 0 or position <= 0:
+        return False
+    if position >= duration:
+        return True
+    # Short credit tails often leave a Jellyfin bookmark even after the story ends.
+    return (item.get("Type") == "Episode" and position * 100 >= duration * 85
+            and duration - position <= 180 * TICKS_PER_SECOND)
+
+
 def _resume_card(item, *, resumable_only=True):
     if item.get("Type") not in RESUME_TYPES or not item.get("Name"):
         return None
@@ -126,7 +142,8 @@ def _resume_card(item, *, resumable_only=True):
         duration = int(item.get("RunTimeTicks") or 0)
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
-    if not 0 < position <= MAX_POSITION_TICKS or (duration and position >= duration):
+    finished = _played_to_end(item, position, duration)
+    if finished or not 0 < position <= MAX_POSITION_TICKS:
         if resumable_only:
             return None
         position = 0
@@ -137,8 +154,65 @@ def _resume_card(item, *, resumable_only=True):
         "episode_title": item["Name"] if episode else "",
         "season": item.get("ParentIndexNumber"), "episode": item.get("IndexNumber"),
         "year": item.get("ProductionYear"), "position_ticks": position, "duration_ticks": duration,
+        "played": finished,
         "has_image": bool(item.get("BackdropImageTags") or (item.get("ImageTags") or {}).get("Primary")),
     }
+
+
+def _resume_series_id(item):
+    if item.get("Type") != "Episode":
+        return None
+    try:
+        return UUID(item.get("SeriesId", "")).hex
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _last_played(item):
+    value = (item.get("UserData") or {}).get("LastPlayedDate")
+    try:
+        date = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return UNKNOWN_PLAYED_DATE
+    return date if date.tzinfo else date.replace(tzinfo=UTC)
+
+
+def _episode_activity(item):
+    season, episode = item.get("ParentIndexNumber"), item.get("IndexNumber")
+    return (_last_played(item), season if type(season) is int else -1,
+            episode if type(episode) is int else -1)
+
+
+def _continue_cards(items, played_items, hidden):
+    finished_by_series = {}
+    for item in played_items:
+        series_id = _resume_series_id(item)
+        if series_id and (item.get("UserData") or {}).get("Played") is True:
+            activity = _episode_activity(item)
+            if series_id not in finished_by_series or activity > finished_by_series[series_id]:
+                finished_by_series[series_id] = activity
+
+    groups, cards = set(), []
+    for item in sorted(items, key=_last_played, reverse=True):
+        if item.get("LocationType") in {"Virtual", "Offline"}:
+            continue
+        card = _resume_card(item, resumable_only=False)
+        if not card or not (card["position_ticks"] or card["played"]):
+            continue
+        series_id = _resume_series_id(item)
+        group = ("series", series_id) if series_id else ("item", card["id"])
+        if group in groups:
+            continue
+        groups.add(group)
+        finished = finished_by_series.get(series_id)
+        if finished and finished >= _episode_activity(item):
+            continue
+        # The newest activity owns the slot even when completed or hidden.
+        if card["position_ticks"] and hidden.get(card["id"]) != _resume_stamp(item):
+            cards.append(card)
+        if len(cards) >= RESUME_LIMIT:
+            break
+    return cards
 
 
 def _movie_id(client, items, title, year, tmdb_id):
@@ -206,7 +280,6 @@ def _episode_cards(items):
             user_data = item.get("UserData") or {}
             episodes.append(card | {
                 "description": item["Overview"].strip() if isinstance(item.get("Overview"), str) else "",
-                "played": bool(user_data.get("Played")),
                 "last_played": user_data.get("LastPlayedDate") or "",
             })
     return episodes
@@ -411,17 +484,31 @@ def create_movie_playback_router(backend, administrator=None):
         if not profile_id:
             return {"items": []}
         result = _jellyfin_json(base_url, config["api_key"], "/UserItems/Resume", {
-            "UserId": profile_id, "IncludeItemTypes": "Movie,Episode", "Limit": 30,
+            "UserId": profile_id, "IncludeItemTypes": "Movie,Episode", "Limit": RESUME_SCAN_LIMIT,
             "EnableUserData": "true", "EnableTotalRecordCount": "false", "ImageTypeLimit": 1,
             "EnableImageTypes": "Primary,Backdrop",
         })
+        items = [item for item in (result.get("Items") or [])[:RESUME_SCAN_LIMIT] if isinstance(item, dict)]
+        access.assert_current(request)
+        played_items = []
+        if any(_resume_series_id(item) for item in items):
+            try:
+                history = _jellyfin_json(base_url, config["api_key"], "/Items", {
+                    "UserId": profile_id, "IncludeItemTypes": "Episode", "Recursive": "true",
+                    "Filters": "IsPlayed", "SortBy": "DatePlayed", "SortOrder": "Descending",
+                    "EnableUserData": "true", "EnableImages": "false", "EnableTotalRecordCount": "false",
+                    "Limit": RESUME_SCAN_LIMIT,
+                }, timeout=1.5)
+            except HTTPException as error:
+                if error.status_code not in (404, 502, 503):
+                    raise
+            else:
+                played_items = [item for item in (history.get("Items") or [])[:RESUME_SCAN_LIMIT]
+                                if isinstance(item, dict)]
+        access.assert_current(request)
         hidden = read_hidden(resume_path(request, base_url, profile_id))
-        cards = []
-        for item in (result.get("Items") or [])[:30]:
-            card = _resume_card(item) if isinstance(item, dict) else None
-            if card and hidden.get(card["id"]) != _resume_stamp(item):
-                cards.append(card)
-        return {"items": cards, "generation": generation, "profile_id": profile_id}
+        return {"items": _continue_cards(items, played_items, hidden),
+                "generation": generation, "profile_id": profile_id}
 
     @router.post("/api/media-center/continue-watching/{item_id}/action")
     def resume_action(request: Request, item_id: UUID, body: ResumeAction):
@@ -635,7 +722,7 @@ def create_movie_playback_router(backend, administrator=None):
             position = int((item.get("UserData") or {}).get("PlaybackPositionTicks") or 0)
         except (ValueError, TypeError, AttributeError):
             raise HTTPException(502, "Jellyfin konnte den Wiedergabestand nicht laden.") from None
-        if not 0 < position <= MAX_POSITION_TICKS or (duration and position >= duration):
+        if not 0 < position <= MAX_POSITION_TICKS or _played_to_end(item, position, duration):
             position = 0
         return {"item_id": item_id, "position_ticks": position, "duration_ticks": duration,
                 "profile_id": profile_id, "generation": generation}
