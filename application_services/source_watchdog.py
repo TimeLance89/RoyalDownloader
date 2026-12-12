@@ -8,8 +8,9 @@ class SourceWatchdog:
     def __init__(self, owner):
         self.owner = owner
 
-    def result(self, key, *, kind="provider", failed=False, recovered=False, rollback=False):
-        """Only completed, meaningful probes count; partial probes never recover incidents."""
+    def result(self, key, *, kind="provider", failed=False, recovered=False, rollback=False,
+               confirmed_failure=False):
+        """Track individual checks and already confirmed runtime failures."""
         owner = self.owner
         store = owner.hosters.store if kind == "hoster" else owner.store
         with owner.lock:
@@ -18,11 +19,11 @@ class SourceWatchdog:
             now = owner.clock()
             if recovered:
                 state.update(failures=0, first_failure_at=0, phase="healthy", incident=None)
-            elif failed or rollback:
+            elif failed or rollback or confirmed_failure:
                 failures = old.get("failures", 0) + 1
                 state.update(failures=failures, first_failure_at=old.get("first_failure_at") or now,
                              phase="retrying")
-                if failures >= 2 or rollback:
+                if failures >= 2 or rollback or confirmed_failure:
                     incident = old.get("incident")
                     if not incident:
                         incident = {"id": uuid.uuid4().hex,

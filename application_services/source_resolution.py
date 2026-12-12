@@ -365,17 +365,16 @@ def _extract_from_movie(
             res.referer = hoster.referer or movie.url or play_url
             res.origin = hoster.origin or ""
         elif name == "voe":
-            pool = _shared_browser_pool("VOE-Fallback")
-            if pool is None:
-                continue
-            check = pre_check_voe(play_url, session=session)
+            page_referer = hoster.referer or movie.url or play_url
+            check = pre_check_voe(play_url, session=session, referer=page_referer)
             if check == VOE_NOT_FOUND:
                 log("  VOE 404 – nächster Hoster", "warn")
                 observe_hoster_safely(name, play_url, False, (time.monotonic() - resolve_started) * 1000, res.provider, "404")
                 continue
             try:
                 res.stream_info = extract_stream_url(
-                    play_url, session=session, log_cb=resolve_log, pool=pool,
+                    play_url, session=session, log_cb=resolve_log,
+                    pool=_shared_browser_pool("VOE-Fallback"), referer=page_referer,
                 )
             except Exception as exc:
                 resolve_error = str(exc)

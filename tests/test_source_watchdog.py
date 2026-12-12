@@ -65,6 +65,34 @@ def test_individual_hoster_escalates_with_healthy_alternatives_and_push_opt_out(
         owner.stop()
 
 
+def test_confirmed_runtime_hoster_outage_creates_one_inbox_incident(tmp_path):
+    owner = monitor(tmp_path)
+    try:
+        def observe(index, ok=False, error="parser could not resolve video"):
+            owner.hosters.observe("voe", f"https://voe.example/embed/{index}", ok, 10, "filmpalast", error)
+
+        for index in range(5):
+            observe(index, error="HTTP 404")
+        for _ in range(5):
+            observe(10)
+        assert owner.watchdog.incidents("admin") == []
+
+        observe(11)
+        observe(12)
+        assert owner.hosters.store.entry("voe")["diagnosis"] == "broken"
+        incident, = owner.watchdog.incidents("admin")
+        owner.watchdog.acknowledge(incident["id"], "admin")
+        observe(13)
+        current, = owner.watchdog.incidents("admin")
+        assert current["id"] == incident["id"] and current["read"]
+
+        for index in range(20, 40):
+            observe(index, ok=True, error="")
+        assert owner.watchdog.incidents("admin") == []
+    finally:
+        owner.stop()
+
+
 def test_canary_proof_restored_from_same_recent_hash_without_persisting_tokens(tmp_path):
     owner = monitor(tmp_path)
     url = "https://voe.example/embed?token=private"
