@@ -20,10 +20,11 @@ import random
 import re
 import shutil
 import string
+import sys
 import threading
 import time
 from typing import Callable, List, Optional, Tuple
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse, urlunsplit
 
 from core.owned_process import stop_async
 from core.egress import get_manager
@@ -524,6 +525,37 @@ class VOEBrowserPool:
         nodriver_patch.ensure_cdp_utf8()
         import nodriver as uc
         nodriver_patch.apply()  # nodriver-Listener-Busy-Loop-Fix (siehe Modul)
+        remote = os.environ.get("ROYAL_VOE_BROWSER_CDP_URL", "").strip()
+        if remote:
+            endpoint = urlparse(remote)
+            if (
+                endpoint.scheme != "http"
+                or endpoint.netloc != "royal-voe-browser:9222"
+                or endpoint.path not in ("", "/")
+                or endpoint.query
+                or endpoint.fragment
+            ):
+                raise ValueError("Ungültige Adresse für den isolierten VOE-Browser")
+
+            class IsolatedBrowser(uc.Browser):
+                async def attach(self, target=None):
+                    advertised = urlparse(self.websocket_url)
+                    if advertised.scheme != "ws" or not advertised.path.startswith("/devtools/browser/"):
+                        raise RuntimeError("Ungültige DevTools-Adresse vom VOE-Browser")
+                    self.websocket_url = urlunsplit(
+                        ("ws", endpoint.netloc, advertised.path, "", "")
+                    )
+                    return await super().attach(target)
+
+            config = uc.Config(
+                host=endpoint.hostname,
+                port=endpoint.port,
+                browser_executable_path=sys.executable,
+            )
+            self._browser = IsolatedBrowser(config)
+            await self._browser.start()
+            return self._browser
+
         executable = _chrome_executable()
         if executable:
             self._log(f"Starte Chrome: {executable}")
@@ -743,7 +775,7 @@ class VOEBrowserPool:
             _remember_stream(event.response.url, "response")
 
         self._log(f"Lade VOE: {target_url[:70]}")
-        connection = self._browser.connection
+        connection = getattr(self._browser, "connection", None) or self._browser
         before = await asyncio.wait_for(connection.send(cdp_target.get_targets()), timeout=3)
         existing = {target.target_id for target in before}
         tab = await self._browser.get("about:blank", new_tab=True)

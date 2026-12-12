@@ -11,10 +11,19 @@ from core.network_guard import stop_safe_proxy
 
 def command(arguments):
     manager = get_manager()
-    # Direct mode retains the sidecar's existing command exactly.
-    return list(arguments) + (
-        manager.browser_proxy_args() if manager.mode == "privacy" else []
-    )
+    args = list(arguments)
+    guard_direct = args and args[0] == "--guard-direct"
+    if guard_direct:
+        args.pop(0)
+    if manager.mode == "privacy":
+        return args + manager.browser_proxy_args()
+    if guard_direct:
+        return args + manager.browser_proxy_args() + [
+            "--proxy-bypass-list=<-loopback>",
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ]
+    return args
 
 
 def main():

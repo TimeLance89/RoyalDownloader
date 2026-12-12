@@ -21,6 +21,8 @@ services:
     depends_on:
       royal-browser:
         condition: service_healthy
+      royal-voe-browser:
+        condition: service_started
     ports:
       # Web interface: http://<NAS-IP>:8765
       # For a host-managed reverse proxy/tunnel set ROYAL_BIND_ADDRESS=127.0.0.1.
@@ -32,6 +34,7 @@ services:
     networks:
       - default
       - browser_isolation
+      - voe_browser_isolation
     volumes:
       # Persistent application revision used by in-app updates.
       - ./runtime:/runtime
@@ -73,6 +76,7 @@ services:
       # Provider Chromium runs in the mount-less sidecar below, never in the
       # main Royal trust domain while Compose is used.
       ROYAL_BROWSER_CDP_URL: http://royal-browser:9222
+      ROYAL_VOE_BROWSER_CDP_URL: http://royal-voe-browser:9222
       JELLYFIN_URL: ${JELLYFIN_URL:-}
       JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
       JELLYFIN_API_KEY_FILE: ${JELLYFIN_API_KEY_FILE:-}
@@ -151,7 +155,7 @@ services:
   # media mounts, API tokens or host port. The browser may therefore use the
   # Docker container itself as its outer sandbox without sharing Royal's trust
   # domain. CDP is reachable only on the dedicated bridge network.
-  royal-browser:
+  royal-browser: &browser_service
     build:
       context: .
       args:
@@ -198,6 +202,27 @@ services:
       retries: 6
       start_period: 10s
 
+  # VOE owns its browser session independently of SerienStream verification.
+  royal-voe-browser:
+    <<: *browser_service
+    container_name: royal-voe-browser
+    networks:
+      - voe_browser_isolation
+    pids_limit: 384
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./deploy/voe-browser-seccomp.json
+    cap_add:
+      - SYS_CHROOT
+    command:
+      - >-
+        python -m integrations.browser_cdp_proxy --listen-host 0.0.0.0 &
+        exec python -m core.browser_egress --guard-direct chromium
+        --headless --disable-gpu --disable-extensions --mute-audio
+        --disable-background-networking --no-first-run --no-default-browser-check
+        --remote-debugging-port=9223
+        --user-data-dir=/browser-profile --window-size=1280,900 about:blank
+
   seerr:
     image: ghcr.io/seerr-team/seerr:${SEERR_IMAGE_TAG:-v3.4.1}
     init: true
@@ -222,4 +247,6 @@ services:
 
 networks:
   browser_isolation:
+    driver: bridge
+  voe_browser_isolation:
     driver: bridge
