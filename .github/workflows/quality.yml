@@ -648,8 +648,10 @@ jobs:
                   tab = await browser.get("chrome://sandbox", new_tab=True)
                   try:
                       for _ in range(25):
+                          # Solange chrome://sandbox noch lädt, liefert evaluate
+                          # ExceptionDetails statt Text; dann weiter warten.
                           status = await tab.evaluate("document.body.innerText")
-                          if status and "adequately sandboxed" in status.lower():
+                          if isinstance(status, str) and "adequately sandboxed" in status.lower():
                               break
                           await asyncio.sleep(0.2)
                       else:
