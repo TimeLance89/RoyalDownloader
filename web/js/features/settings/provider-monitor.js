@@ -109,7 +109,11 @@ export function createProviderMonitor(root, { client = api, events = websocket }
     }).join("");
     const coverageNode = root.querySelector('[data-monitor="coverage"]');
     if (coverageNode.innerHTML !== coverageMarkup) coverageNode.innerHTML = coverageMarkup;
-    text("counts", service ? `${service.active_sources} ${service.active_sources === 1 ? "Quelle" : "Quellen"} aktiv · ${service.available_video_services} Videoanbieter verfügbar` : "Noch keine Verfügbarkeitsdaten");
+    const hosts = value.hosters || [];
+    const testable = hosts.filter(host => host.reference_count > 0).length;
+    const checks = hosts.some(host => host.reference_count != null)
+      ? ` · ${testable} von ${hosts.length} Videoanbietern mit aktuellem Testlink` : "";
+    text("counts", service ? `${service.active_sources} ${service.active_sources === 1 ? "Quelle" : "Quellen"} aktiv · ${service.available_video_services} Videoanbieter verfügbar${checks}` : "Noch keine Verfügbarkeitsdaten");
     text("impact", state === "healthy" ? "Downloads: Keine Einschränkungen erkannt." : state === "action_required" ? "Auswirkung auf Downloads: Mindestens ein eingerichteter Bereich ist derzeit nicht verfügbar." : service?.user_impact === "reduced_redundancy" ? "Auswirkung auf Downloads: Verfügbare Alternativen bleiben nutzbar." : "Auswirkung auf Downloads: Noch nicht zuverlässig bewertet.");
     text("required", `Aktion erforderlich: ${service?.action_required ? "Ja – betroffene Quellen prüfen." : "Nein"}`);
     text("last-check", `Letzte Prüfung: ${recentDate(service?.last_check_at)}`);
@@ -129,6 +133,14 @@ export function createProviderMonitor(root, { client = api, events = websocket }
     const label = { none: "Keine", unconfirmed: "Noch nicht bestätigt", relevant: "Weniger Ausweichquellen", blocking: "Blockierend" };
     return `<p>Auswirkung auf Royal: ${label[impact?.impact] || "Noch nicht bewertet"}<br>Aktion erforderlich: ${impact?.action_required ? "Ja" : "Nein"}${impact?.availability === "available" ? "<br>Bestätigt verfügbar" : ""}</p>`;
   }
+  function checkInfo(source, enabled) {
+    const depth = { light: "Leicht", standard: "Standard", full: "Vollständig" }[source.last_intensity];
+    const references = source.reference_count == null ? "" : ` · Testlinks: ${Number(source.reference_count)}`;
+    const failures = source.retry_count > 0 ? ` · Fehlversuche: ${Number(source.retry_count)}` : "";
+    const next = source.running ? "Prüfung läuft" : source.reference_count === 0 ? "Wartet auf aktuelle Testlinks"
+      : enabled ? date(source.next_check_at) : "Automatisch pausiert";
+    return `Letzte Prüfung: ${date(source.last_check_at)}${depth ? ` (${depth})` : ""}${references}${failures} · Nächste Prüfung: ${next}`;
+  }
   function render() {
     if (!value) return;
     if (!dirty) {
@@ -140,7 +152,7 @@ export function createProviderMonitor(root, { client = api, events = websocket }
     }
     renderService();
     if (!technical().open) return;
-    root.querySelector('[data-monitor="summary"]').textContent = `${value.providers.filter(p => p.enabled).length} aktive Quellen · ${Object.entries(value.summary).filter(([, count]) => count).map(([state, count]) => `${count} ${labels[state] || state}`).join(" · ")} · Hoster: ${Object.entries(value.hoster_summary || {}).filter(([, count]) => count).map(([state, count]) => `${count} ${labels[state] || state}`).join(" · ") || "Noch keine Diagnose"} · Letzte Komplettprüfung: ${date(value.last_complete_check_at)} · Nächste Prüfung: ${value.config.enabled ? date(value.next_check_at) : "Pausiert"}`;
+    root.querySelector('[data-monitor="summary"]').textContent = `${value.providers.filter(p => p.enabled).length} aktive Quellen · ${Object.entries(value.summary).filter(([, count]) => count).map(([state, count]) => `${count} ${labels[state] || state}`).join(" · ")} · Hoster: ${Object.entries(value.hoster_summary || {}).filter(([, count]) => count).map(([state, count]) => `${count} ${labels[state] || state}`).join(" · ") || "Noch keine Diagnose"} · Letzte Anbieterrunde: ${date(value.last_complete_check_at)} · Nächste Prüfung: ${value.config.enabled ? date(value.next_check_at) : "Pausiert"}`;
     const list = root.querySelector('[data-monitor="providers"]');
     const opened = new Set([...list.querySelectorAll("details[open]")].map(node => node.dataset.panel || node.dataset.provider));
     updateList(list, [value.providers, value.config.enabled, value.service?.sources?.providers], () => value.providers.map(provider => {
@@ -150,7 +162,7 @@ export function createProviderMonitor(root, { client = api, events = websocket }
         <summary><strong>${esc(provider.label)}</strong> · ${provider.enabled ? labels[provider.diagnosis] || esc(provider.diagnosis) : "Pausiert"}${provider.running ? " · Prüfung läuft" : ""}${repair ? " · Reparatur aktiv" : ""}</summary>
         ${sourceImpact("providers", provider.provider)}
         <p class="dim">${esc(provider.domain)} · ${esc(provider.contract.media_types.join(", "))} · Runtime: ${esc(labels[provider.runtime.state] || provider.runtime.state)}<br>Priorität: ${Object.entries(provider.priority || {}).map(([media, rank]) => `${esc(media)} ${rank}`).join(" · ") || "—"}<br>Letzter Prüfungsfehler: ${esc(reasons[provider.last_error] || provider.last_error || "—")}</p>
-        <p>Letzte Prüfung: ${date(provider.last_check_at)} · Nächste Prüfung: ${provider.enabled && value.config.enabled ? date(provider.next_check_at) : "Automatisch pausiert"}<br>Letzter Erfolg: ${date(provider.last_success_at)}<br>Fehlerquote der Prüfungen (24 h): ${provider.error_rate_24h === null ? "—" : `${Math.round(provider.error_rate_24h * 100)} %`} · Durchschnittliche Prüfdauer: ${provider.average_duration_ms ?? "—"} ms</p>
+        <p>${checkInfo(provider, provider.enabled && value.config.enabled)}<br>Letzter Erfolg: ${date(provider.last_success_at)}<br>Fehlerquote der Prüfungen (24 h): ${provider.error_rate_24h === null ? "—" : `${Math.round(provider.error_rate_24h * 100)} %`} · Durchschnittliche Prüfdauer: ${provider.average_duration_ms ?? "—"} ms</p>
         <div class="table-scroll"><table><thead><tr><th>Test</th><th>Ergebnis</th><th>Zeit</th></tr></thead><tbody>${provider.steps.map(step => `<tr><td>${esc(steps[step.name] || step.name)}${step.sample && !["movies", "series", "anime"].includes(step.sample) ? ` · ${esc(step.sample.slice(0, 6))}` : ""}</td><td>${step.ok === null ? "—" : step.ok ? "✓" : "✕"} ${esc(reasons[step.code] || step.code)}${step.http_status ? ` (HTTP ${step.http_status})` : ""}</td><td>${step.duration_ms} ms</td></tr>`).join("")}</tbody></table></div>
         ${provider.changed ? '<p>Strukturänderung erkannt. Details stehen im Prüfverlauf.</p>' : ""}
         <p>${provider.hosters.map(hoster => `${esc(hoster.name)}: ${esc(labels[hoster.state] || hoster.state)}`).join(" · ")}</p>
@@ -166,14 +178,14 @@ export function createProviderMonitor(root, { client = api, events = websocket }
     if (!list || !technical().open) return;
     const opened = new Set([...list.querySelectorAll("details[open]")].map(node => node.dataset.panel));
     const esc = escapeHtml;
-    updateList(list, [value.hosters, value.service?.sources?.hosters], () => (value.hosters || []).map(hoster => {
+    updateList(list, [value.hosters, value.config.enabled, value.service?.sources?.hosters], () => (value.hosters || []).map(hoster => {
       const id = esc(hoster.hoster), panel = `hoster-${hoster.hoster}`;
       const metric = hoster.metrics_24h;
-      return `<details data-panel="${esc(panel)}" ${opened.has(panel) ? "open" : ""}><summary><strong>${esc(hoster.label)}</strong> · ${esc(labels[hoster.diagnosis] || hoster.diagnosis)}${hoster.active_repair ? " · Reparatur aktiv" : ""}</summary>
+      return `<details data-panel="${esc(panel)}" ${opened.has(panel) ? "open" : ""}><summary><strong>${esc(hoster.label)}</strong> · ${esc(labels[hoster.diagnosis] || hoster.diagnosis)}${hoster.running ? " · Prüfung läuft" : hoster.reference_count === 0 ? " · Wartet auf Testlinks" : ""}${hoster.active_repair ? " · Reparatur aktiv" : ""}</summary>
         ${sourceImpact("hosters", hoster.hoster)}
         <p>Letzte tatsächliche Nutzung: ${!hoster.metrics_24h.attempts ? "Noch keine aktuellen Ergebnisse" : (hoster.last_success_at || 0) > (hoster.last_failure_at || 0) ? "Erfolgreich" : "Nicht erfolgreich"}</p>
         <p>Domains: ${hoster.domains.map(esc).join(", ") || "Noch keine beobachtet"}<br>Resolver: ${esc(hoster.contract.resolver)}${hoster.contract.browser_fallback ? " · Browser-Fallback vorhanden (nicht aktiv geprüft)" : hoster.contract.probe_mode === "runtime_only" ? " · Produktionspfad nicht vollständig aktiv geprüft" : ""}<br>Provider: ${hoster.providers.map(esc).join(", ") || "—"}<br>Fähigkeiten: ${hoster.contract.capabilities.map(esc).join(", ")}</p>
-        <p>24 h: ${metric.attempts} Versuche · Erfolg ${metric.success_rate === null ? "—" : `${Math.round(metric.success_rate * 100)} %`} · Median ${metric.median_resolve_ms ?? "—"} ms<br>7 Tage: ${hoster.metrics_7d.attempts} Versuche · Erfolg ${hoster.metrics_7d.success_rate === null ? "—" : `${Math.round(hoster.metrics_7d.success_rate * 100)} %`}<br>Letzter Erfolg: ${date(hoster.last_success_at)} · Letzter Fehler: ${date(hoster.last_failure_at)}<br>Letzte Prüfung: ${date(hoster.last_check_at)} · Nächste Prüfung: ${date(hoster.next_check_at)}</p>
+        <p>24 h: ${metric.attempts} Versuche · Erfolg ${metric.success_rate === null ? "—" : `${Math.round(metric.success_rate * 100)} %`} · Median ${metric.median_resolve_ms ?? "—"} ms<br>7 Tage: ${hoster.metrics_7d.attempts} Versuche · Erfolg ${hoster.metrics_7d.success_rate === null ? "—" : `${Math.round(hoster.metrics_7d.success_rate * 100)} %`}<br>Letzter Erfolg: ${date(hoster.last_success_at)} · Letzter Fehler: ${date(hoster.last_failure_at)}<br>${checkInfo(hoster, value.config.enabled)}</p>
         <div class="table-scroll"><table><thead><tr><th>Test</th><th>Ergebnis</th><th>Zeit</th></tr></thead><tbody>${hoster.steps.map(step => `<tr><td>${esc(steps[step.name] || step.name)}</td><td>${["browser_fallback_required", "runtime_validation_required"].includes(step.code) ? "⚠" : step.ok === null ? "—" : step.ok ? "✓" : "✕"} ${esc(reasons[step.code] || step.code)}</td><td>${step.duration_ms ? `${step.duration_ms} ms` : "—"}</td></tr>`).join("")}</tbody></table></div>
         <button type="button" class="btn-ghost" data-kind="hoster" data-provider="${id}" data-action="probe" ${hoster.running ? "disabled" : ""}>Jetzt prüfen</button><button type="button" class="btn-ghost" data-kind="hoster" data-provider="${id}" data-action="full" ${hoster.running ? "disabled" : ""}>Vollständigen Test starten</button>
         <details data-panel="${esc(panel)}-repairs" ${opened.has(`${panel}-repairs`) ? "open" : ""}><summary>Reparaturen (${hoster.repairs_count ?? hoster.repairs.length})</summary>${hoster.repairs.map(item => `<article><p>Repair ${esc(item.id.slice(0, 8))} · ${esc(item.state)} · ${esc(item.confidence)} · Shadow ${item.validation.validated_detail_pages}/${item.validation.known_detail_pages}</p><div class="table-scroll"><pre>${esc(JSON.stringify({ vorher: item.previous_profile, nachher: item.profile }, null, 2))}</pre></div><button type="button" class="btn-ghost" data-kind="hoster" data-provider="${id}" data-repair="${esc(item.id)}" data-action="${hoster.active_repair === item.id ? "rollback" : "activate"}">${hoster.active_repair === item.id ? "Reparatur zurücksetzen" : "Erneut validieren und aktivieren"}</button></article>`).join("")}</details>
