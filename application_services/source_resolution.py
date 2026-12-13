@@ -879,15 +879,15 @@ def _enqueue_hoster_attempt(
             or current.get("attempt_id") != logical_attempt_id
         ):
             return
-        if getattr(job, "failure_kind", "") == "audio_language_mismatch":
-            if huhu_episode:
-                if reject_huhu_audio(huhu_episode):
-                    log("Huhu-Tonspur abgewiesen und für diese Folge dauerhaft gesperrt.", "warn")
-                else:
-                    log("Huhu-Tonspur abgewiesen. Sperre konnte nicht gespeichert werden.", "err")
-            on_job_done(False, msg, label, out_path, slug=movie_slug, job_id=logical_job["job_id"], attempt_id=logical_attempt_id)
-            return
-        if result.hoster_url_used:
+        audio_mismatch = getattr(job, "failure_kind", "") == "audio_language_mismatch"
+        if audio_mismatch and huhu_episode:
+            if reject_huhu_audio(huhu_episode):
+                log("Huhu-Tonspur abgewiesen und für diese Folge dauerhaft gesperrt.", "warn")
+            else:
+                log("Huhu-Tonspur abgewiesen. Sperre konnte nicht gespeichert werden.", "err")
+        # Eine falsche Tonspur sagt nichts über die Zuverlässigkeit des
+        # Hosters aus und fließt deshalb nicht in dessen Statistik ein.
+        if result.hoster_url_used and not audio_mismatch:
             state.hoster_intel.record_download(
                 result.hoster_url_used,
                 ok,
@@ -920,6 +920,11 @@ def _enqueue_hoster_attempt(
             return
 
         is_slow = getattr(job, "failure_kind", "") == "slow"
+        if audio_mismatch:
+            # Nur diese Quelle ist für diese Folge unbrauchbar. Ein frisch
+            # aufgelöster Link liefert dieselbe Tonspur, deshalb direkt zum
+            # nächsten Hoster bzw. Anbieter wechseln.
+            log(f"  {hoster_used}: Tonspur passt nicht – versuche nächste Quelle", "warn")
         if last_resort:
             final_msg = "; ".join(attempt_errors + [f"Letzte langsame Reserve: {msg}"])
             if parse_episode_slug(movie_slug) and gate_retry and gate_retry("source_unavailable"):
@@ -946,7 +951,8 @@ def _enqueue_hoster_attempt(
         # Signierte CDN-Links können zwischen Probe und Download ablaufen. Den
         # gleichen Hoster genau einmal frisch extrahieren, bevor er ausscheidet.
         source_url = result.source_hoster_url
-        if not is_slow and source_url and source_url not in refreshed_hoster_urls:
+        if (not is_slow and not audio_mismatch and source_url
+                and source_url not in refreshed_hoster_urls):
             refreshed_hoster_urls.add(source_url)
             log(f"  {hoster_used}: Link wird einmal frisch aufgelöst …", "warn")
             # Ein abgelaufener Hoster-/CDN-Link darf genau einen Cache-Miss
@@ -1196,10 +1202,13 @@ def _enqueue_hoster_attempt(
             ):
                 return False
             add_front = getattr(state.dl_queue, "add_front", None)
-            # Langsame Reserven ohne Speed-Limit koennen stundenlang kriechen.
-            # Sie kommen ans Queue-Ende, damit schnelle Downloads nicht hinter
-            # ihnen verhungern; normale Folgeversuche behalten ihren Slot vorn.
-            if add_front and not last_resort:
+            # Erstversuche reihen sich hinten ein (FIFO), damit Folgen in der
+            # gewählten Reihenfolge starten (E03 vor E07). Nur Folgeversuche
+            # derselben Folge (frischer Link, Hosterwechsel) behalten ihren
+            # Platz vorn. Langsame Reserven ohne Speed-Limit kommen immer ans
+            # Ende, damit schnelle Downloads nicht hinter ihnen verhungern.
+            follow_up = bool(attempt_errors or refreshed_hoster_urls)
+            if add_front and follow_up and not last_resort:
                 add_front(job)
             else:
                 state.dl_queue.add(job)

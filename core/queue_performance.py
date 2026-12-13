@@ -27,7 +27,7 @@ from types import ModuleType
 from typing import Any
 
 import api.api_queue_router as api_queue_router
-from media.downloader import DownloadJob, DownloadQueue
+from media.downloader import DownloadJob, DownloadQueue, preparation_allowed
 
 
 QUEUE_UPDATE_INTERVAL_SECONDS = 0.5
@@ -216,12 +216,20 @@ def _optimized_queue_scheduler(self, generation: int):
                 and generation == self._scheduler_generation
                 and self._jobs
             ):
+                download_slot = _download_slot_can_start(
+                    self, active_downloads, active_hosts,
+                )
+                # Just in time: nur so viele Inhalte vorab auflösen, wie
+                # Download-Slots plus Vorlauf gleich abarbeiten können.
                 preparation_slot = (
                     self._pending_preparations > 0
                     and active_preparations < self._max_preparations
-                )
-                download_slot = _download_slot_can_start(
-                    self, active_downloads, active_hosts,
+                    and preparation_allowed(
+                        self._max_parallel,
+                        active_downloads,
+                        self._pending_downloads,
+                        download_slot,
+                    )
                 )
                 if not preparation_slot and not download_slot:
                     # This is the important large-queue fast path.  While all
