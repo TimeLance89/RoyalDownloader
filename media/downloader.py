@@ -108,6 +108,28 @@ _YTDLP_FRAGMENT_ERROR_MARKERS = (
 # sobald mehrere Downloads gleichzeitig laufen. Deshalb laeuft pro Host-Gruppe
 # nur ein Download; der zweite Queue-Slot nimmt derweil einen anderen Host.
 PER_HOST_MAX_PARALLEL = int(_env_number("DOWNLOAD_PER_HOST_PARALLEL", 1, 1, 16))
+# Vorbereitungen (Quellen-/Hoster-Auflösung) laufen "just in time": Es werden
+# höchstens so viele Downloads vorab aufgelöst, wie Slots plus dieser Vorlauf
+# erlauben. Das spart Provider-Aufrufe und verhindert, dass signierte
+# Stream-Links ablaufen, während sie in der Queue warten.
+PREPARATION_LOOKAHEAD = int(_env_number("DOWNLOAD_PREPARATION_LOOKAHEAD", 1, 0, 16))
+
+
+def preparation_allowed(
+    max_parallel: int,
+    active_downloads: int,
+    pending_downloads: int,
+    download_slot_usable: bool,
+) -> bool:
+    """Darf jetzt eine weitere Vorbereitung starten?
+
+    Ja, wenn ein Download-Slot frei ist, den keiner der wartenden Downloads
+    nutzen kann (z. B. wegen Host-Limit), oder wenn aktive plus wartende
+    Downloads den Vorlauf noch nicht füllen.
+    """
+    if active_downloads < max_parallel and not download_slot_usable:
+        return True
+    return active_downloads + pending_downloads < max_parallel + PREPARATION_LOOKAHEAD
 
 
 def host_group_for_url(url: str) -> str:
@@ -1493,6 +1515,32 @@ class DownloadQueue:
         with self._lock:
             return [job for _job_id, job in self._jobs]
 
+    def preparation_capacity(self) -> bool:
+        """True, wenn eine Vorbereitung außerhalb des Schedulers (z. B. eine
+        Quellen-Wiederholung) jetzt sinnvoll ist, ohne Links auf Vorrat zu
+        erzeugen."""
+        with self._lock:
+            active_hosts: dict[str, int] = {}
+            active_downloads = 0
+            for active_job, _thread, _started in self._active.values():
+                if getattr(active_job, "is_preparation_job", False):
+                    continue
+                active_downloads += 1
+                group = getattr(active_job, "host_group", "")
+                if group:
+                    active_hosts[group] = active_hosts.get(group, 0) + 1
+            pending = [
+                job for _jid, job in self._jobs
+                if not getattr(job, "is_preparation_job", False)
+            ]
+            usable = active_downloads < self._max_parallel and any(
+                active_hosts.get(getattr(job, "host_group", ""), 0) < self._per_host_limit
+                for job in pending
+            )
+            return preparation_allowed(
+                self._max_parallel, active_downloads, len(pending), usable,
+            )
+
     def active_count(self) -> int:
         with self._lock:
             return len(self._active)
@@ -1604,11 +1652,26 @@ class DownloadQueue:
                         group = getattr(active_job, "host_group", "")
                         if group:
                             active_hosts[group] = active_hosts.get(group, 0) + 1
+                    pending_downloads = [
+                        queued for _jid, queued in self._jobs
+                        if not getattr(queued, "is_preparation_job", False)
+                    ]
+                    download_slot_usable = active_downloads < self._max_parallel and any(
+                        active_hosts.get(getattr(queued, "host_group", ""), 0) < self._per_host_limit
+                        for queued in pending_downloads
+                    )
+                    may_prepare = (
+                        active_preparations < self._max_preparations
+                        and preparation_allowed(
+                            self._max_parallel, active_downloads,
+                            len(pending_downloads), download_slot_usable,
+                        )
+                    )
                     candidates = [
                         (self._job_priority(queued), i)
                         for i, (_jid, queued) in enumerate(self._jobs)
                         if (
-                            active_preparations < self._max_preparations
+                            may_prepare
                             if getattr(queued, "is_preparation_job", False)
                             else (
                                 active_downloads < self._max_parallel

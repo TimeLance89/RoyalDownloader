@@ -732,8 +732,8 @@ def _retry_one_waiting_episode(provider_state: str, preferred: Optional[dict] = 
             return False
         if provider_state == COOLDOWN and status["remaining_seconds"] <= 0:
             return False
-        if any(getattr(job, "is_preparation_job", False)
-               for job in state.dl_queue.pending_jobs() + state.dl_queue.active_jobs()):
+        if any(getattr(job, "is_preparation_job", False) for job in state.dl_queue.pending_jobs()
+               + state.dl_queue.active_jobs()) or not getattr(state.dl_queue, "preparation_capacity", lambda: True)():
             return False
         with state.queue_claim_lock:
             now = time.time()
