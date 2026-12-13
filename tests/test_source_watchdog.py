@@ -86,8 +86,11 @@ def test_confirmed_runtime_hoster_outage_creates_one_inbox_incident(tmp_path):
         current, = owner.watchdog.incidents("admin")
         assert current["id"] == incident["id"] and current["read"]
 
-        for index in range(20, 40):
+        assert NOW <= owner.hosters.store.entry("voe")["next_check_at"] < NOW + 330
+        for index in (20, 20, 20, 21):
             observe(index, ok=True, error="")
+        assert owner.watchdog.incidents("admin")
+        observe(22, ok=True, error="")
         assert owner.watchdog.incidents("admin") == []
     finally:
         owner.stop()
@@ -198,5 +201,67 @@ def test_incomplete_hoster_probes_do_not_escalate_stale_attention(tmp_path, monk
         owner.hosters.check("voe")
         owner.hosters.check("voe")
         assert owner.watchdog.incidents("owner")[0]["key"] == "voe"
+    finally:
+        owner.stop()
+
+def test_manual_round_includes_new_hosters_even_when_paused(tmp_path):
+    owner = monitor(tmp_path)
+    try:
+        owner.store.configure({"enabled": False})
+        owner.probe = SimpleNamespace(run=lambda *args: {
+            "steps": [], "details": [], "responses": [],
+            "hoster_candidates": [{"name": "voe", "url": "https://voe.example/embed/123"}],
+        })
+        owner.schedule_checks("full")
+        owner.check("filmpalast", "full")
+        entry = owner.hosters.store.entry("voe")
+        assert entry["requested_intensity"] == "full"
+        assert entry["next_check_at"] == NOW
+    finally:
+        owner.stop()
+
+
+def test_oldest_first_retries_and_daily_full_checks(tmp_path):
+    owner = monitor(tmp_path)
+    try:
+        owner.store.configure({"enabled": True, "intensity": "standard"})
+        owner.hosters.seed("voe", "https://voe.example/embed/123", "filmpalast")
+        owner.watchdog.result("voe", kind="hoster", failed=True)
+        owner.hosters.store.update("voe", next_check_at=NOW - 50)
+        owner.store.update("filmpalast", next_check_at=NOW)
+        owner.configure({"notify_changes": False})
+        assert owner.store.entry("filmpalast")["next_check_at"] == NOW
+        assert owner.hosters.store.entry("voe")["next_check_at"] == NOW - 50
+        calls = []
+        owner.request = lambda name, depth, manual: calls.append((name, depth))
+        owner._tick()
+        assert calls == [("hoster:voe", "full"), ("filmpalast", "full")]
+        owner.store.update("filmpalast", last_full_check_at=NOW - 3600)
+        owner._tick()
+        assert calls[-1] == ("filmpalast", None)
+        owner.store.configure({"intensity": "light"})
+        owner._tick()
+        assert calls[-2] == ("hoster:voe", None)
+    finally:
+        owner.stop()
+
+
+def test_rounds_rotate_hoster_links(tmp_path):
+    owner = monitor(tmp_path)
+    rounds = []
+
+    def probe(key, intensity, profile, canaries):
+        rounds.append({row["identity"] for row in canaries[:3]})
+        return {"steps": [], "responses": [], "details": [
+            {"identity": identity, "ok": False, "code": "recognition_only"} for identity in rounds[-1]
+        ]}
+
+    try:
+        for index in range(6):
+            owner.hosters.seed("voe", f"https://voe.example/embed/{index}", "filmpalast")
+        owner.hosters.probe = SimpleNamespace(run=probe)
+        owner.hosters.check("voe", "light")
+        owner.hosters.check("voe", "light")
+        assert len(rounds[0] | rounds[1]) == 6
     finally:
         owner.stop()
