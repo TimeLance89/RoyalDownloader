@@ -115,6 +115,7 @@ def test_calendar_api_marks_watchlist_series_as_subscribed(monkeypatch):
     monkeypatch.setattr(api_discovery_router, "get_series_calendar_service", lambda: service)
     monkeypatch.setattr(api_discovery_router, "state", SimpleNamespace(
         watchlist=[{"base_slug": "serienstream:test"}],
+        watchlist_lock=threading.RLock(),
     ))
 
     result = asyncio.run(api_discovery_router.api_series_calendar())

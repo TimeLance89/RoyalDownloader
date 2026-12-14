@@ -26,8 +26,11 @@ def _read_request_head(connection: socket.socket) -> tuple[bytes, bytes]:
 
 def _normalize_host_header(head: bytes, upstream_host: str, upstream_port: int) -> bytes:
     lines = head.removesuffix(b"\r\n\r\n").split(b"\r\n")
-    if not lines or not lines[0].startswith((b"GET ", b"PUT ")):
+    method, separator, target = lines[0].partition(b" ")
+    method = method.upper()
+    if not separator or method not in (b"GET", b"PUT"):
         raise ValueError("Only CDP GET and PUT requests are allowed")
+    lines[0] = method + separator + target
     normalized_host = f"Host: {upstream_host}:{upstream_port}".encode("ascii")
     host_found = False
     for index in range(1, len(lines)):

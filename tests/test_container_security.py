@@ -65,7 +65,7 @@ def test_browser_cdp_proxy_preserves_bidirectional_tcp():
             proxy_thread.start()
             with socket.create_connection(proxy.server_address, timeout=2) as client:
                 client.sendall(
-                    b"GET /devtools/page/royal HTTP/1.1\r\n"
+                    b"get /devtools/page/royal HTTP/1.1\r\n"
                     b"Host: royal-browser:9222\r\n"
                     b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
                 )
@@ -76,6 +76,7 @@ def test_browser_cdp_proxy_preserves_bidirectional_tcp():
                 client.sendall(b"royal-cdp")
                 assert client.recv(4096) == b"royal-cdp"
             expected_host = f"Host: 127.0.0.1:{upstream.server_address[1]}".encode()
+            assert upstream.request_head.startswith(b"GET /devtools/page/royal ")
             assert expected_host in upstream.request_head
             assert b"Host: royal-browser:9222" not in upstream.request_head
             proxy.shutdown()

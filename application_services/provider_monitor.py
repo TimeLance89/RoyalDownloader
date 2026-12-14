@@ -116,17 +116,26 @@ class ProviderMonitor:
         # Running transport calls retain bounded timeouts; no restart creates another pool.
 
     def configure(self, values):
+        previous = self.store.config()
         config = self.store.configure(values)
+        if previous["interval_hours"] == config["interval_hours"]:
+            self.wake.set()
+            return config
         for provider in self.enabled():
-            self._schedule(provider)
+            pending = self.store.entry(provider, ("requested_intensity",))
+            if not pending.get("requested_intensity") and not self.watchdog.retry_delay(provider):
+                self._schedule(provider)
         for hoster in list(self.hosters.inventory):
-            self.hosters.schedule(hoster)
+            pending = self.hosters.store.entry(hoster, ("requested_intensity",))
+            if not pending.get("requested_intensity") and not self.watchdog.retry_delay(hoster, "hoster"):
+                self.hosters.schedule(hoster)
         self.wake.set()
         return config
 
     def schedule_checks(self, intensity):
         now = self.clock()
-        changes = [("providers", key, {"next_check_at": now + index * 30, "requested_intensity": intensity})
+        changes = [("providers", key, {"next_check_at": now + index * 30, "requested_intensity": intensity,
+                                       "batch_started_at": now})
                    for index, key in enumerate(self.enabled())]
         with self.hosters.lock:
             keys = list(self.hosters.inventory)
@@ -157,32 +166,42 @@ class ProviderMonitor:
         self.scheduler_last_error_at = self.clock()
 
     def _tick(self):
-        automatic = self.store.config()["enabled"]
-        for provider in self.enabled():
+        config = self.store.config()
+        automatic = config["enabled"]
+        now = self.clock()
+        due = []
+        sources = [(key, self.store, key) for key in self.enabled()]
+        with self.hosters.lock:
+            sources.extend((f"hoster:{key}", self.hosters.store, key) for key in self.hosters.inventory)
+        for name, store, key in sources:
             try:
-                entry = self.store.entry(provider)
-                if not automatic and not entry.get("requested_intensity"):
+                entry = store.entry(key, ("requested_intensity", "next_check_at", "watchdog", "last_full_check_at"))
+                requested = entry.get("requested_intensity")
+                if not automatic and not requested:
                     continue
-                if not entry.get("next_check_at"):
-                    self._schedule(provider, 300)
-                elif entry["next_check_at"] <= self.clock():
-                    if self.request(provider, entry.get("requested_intensity"), manual=False):
-                        self.store.update(provider, requested_intensity=None)
+                is_hoster = store is self.hosters.store
+                if is_hoster and not self.hosters.candidates(key):
+                    continue
+                deadline = entry.get("next_check_at")
+                if deadline is None:
+                    schedule = self.hosters.schedule if is_hoster else self._schedule
+                    schedule(key, 300)
+                elif deadline <= now:
+                    depth = requested
+                    if not depth and config["intensity"] == "standard":
+                        # Only full provider checks follow series down to episode links.
+                        last_full = entry.get("last_full_check_at") or 0
+                        if entry.get("watchdog", {}).get("failures") or (not is_hoster and now - last_full >= 86400):
+                            depth = "full"
+                    due.append((deadline, name, depth))
             except Exception:
                 self._scheduler_error()
-        with self.hosters.lock:
-            hosters = list(self.hosters.inventory)
-        for hoster in hosters:
+
+        # The two worker slots go to the longest overdue checks across both kinds.
+        for _, name, depth in sorted(due):
             try:
-                entry = self.hosters.store.entry(hoster)
-                if not automatic and not entry.get("requested_intensity"):
-                    continue
-                if not self.hosters.candidates(hoster):
-                    continue
-                if not entry.get("next_check_at"):
-                    self.hosters.schedule(hoster, 300)
-                elif entry["next_check_at"] <= self.clock():
-                    self.request(f"hoster:{hoster}", entry.get("requested_intensity"), manual=False)
+                if self.request(name, depth, manual=False) and not name.startswith("hoster:"):
+                    self.store.update(name, requested_intensity=None)
             except Exception:
                 self._scheduler_error()
 
@@ -245,8 +264,13 @@ class ProviderMonitor:
         if self.stopped or (generation is not None and generation != self.generation):
             return
         diagnosis = diagnose(result, previous.get("fingerprints"))
+        batch = previous.get("batch_started_at")
         for candidate in result.get("hoster_candidates", []):
-            self.hosters.seed(candidate["name"], candidate["url"], provider)
+            self.hosters.seed(candidate["name"], candidate["url"], provider, batch=batch, intensity=intensity)
+        if batch is not None:
+            with self.lock:
+                if self.store.entry(provider, ("batch_started_at",)).get("batch_started_at") == batch:
+                    self.store.update(provider, deferred=True, batch_started_at=None)
         successes = [item for item in result["details"] if item["ok"]]
         for item in successes:
             for language in item.get("content_languages", []):
@@ -274,7 +298,9 @@ class ProviderMonitor:
         elif diagnosis == "healthy" and len(successes) >= 3:
             # A homepage-only success cannot recover a quarantined provider.
             self.health.mark_success(provider, runtime=False)
-        self.store.update(provider, diagnosis=diagnosis, last_check_at=self.clock(), steps=result["steps"],
+        self.store.update(provider, diagnosis=diagnosis, last_check_at=self.clock(), last_intensity=intensity,
+                          last_full_check_at=self.clock() if intensity == "full" else previous.get("last_full_check_at"),
+                          steps=result["steps"],
                           last_error=failures[-1]["code"] if failures else previous.get("last_error", ""),
                           last_error_at=self.clock() if failures else previous.get("last_error_at", 0),
                           canaries=canaries, fingerprints=fingerprints if diagnosis == "healthy" else previous.get("fingerprints", []),
@@ -433,6 +459,8 @@ class ProviderMonitor:
                          "language_evidence": entry.get("language_evidence", {}),
                          "enabled_media_types": [media for media in definition.media_types if not self.has_priorities or key in self.priorities(media)],
                          "diagnosis": entry.get("diagnosis", "unknown"), "running": key in self.active,
+                         "last_intensity": entry.get("last_intensity"),
+                         "retry_count": entry.get("watchdog", {}).get("failures", 0),
                          "last_check_at": entry.get("last_check_at", 0), "next_check_at": entry.get("next_check_at", 0),
                          "last_success_at": entry.get("last_success_at", 0), "steps": entry.get("steps", []),
                          "last_error": entry.get("last_error", ""), "last_error_at": entry.get("last_error_at", 0),
@@ -448,6 +476,7 @@ class ProviderMonitor:
         if provider:
             rows = [row for row in rows if row["provider"] == provider]
         active = [row for row in rows if row["enabled"]]
+        scheduled = active + [row for row in hoster_rows if row.get("reference_count") and row.get("next_check_at")]
         return {"config": self.store.config(), "providers": rows, "hosters": hoster_rows,
                 "service": service,
                 "compact": not details, "persistence": self.store.persistence_status(),
@@ -456,5 +485,5 @@ class ProviderMonitor:
                 "hoster_inventory": {"count": len(self.hosters.inventory), "limit": 64, "rejected": self.hosters.rejected_admissions},
                 "hoster_summary": {state: sum(row["diagnosis"] == state for row in hoster_rows) for state in {"healthy", "degraded", "offline", "broken", "blocked", "unknown", "needs_attention", "repair_available"}},
                 "last_complete_check_at": min((row["last_check_at"] for row in active), default=0),
-                "next_check_at": min((row["next_check_at"] for row in active if row["next_check_at"]), default=0),
+                "next_check_at": min((row["next_check_at"] for row in scheduled if row["next_check_at"]), default=0),
                 "summary": {state: sum(row["diagnosis"] == state for row in active) for state in {"healthy", "degraded", "broken", "blocked", "unknown", "needs_attention", "repair_available"}}}

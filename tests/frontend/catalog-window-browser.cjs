@@ -40,7 +40,7 @@ async function settledCatalogHeight(page, id) {
       } }));
       await page.evaluate(() => {
         fixtureApp.home.homeData.get().newMovies.length = 0;
-        fixtureApp.home.homeData.get().discoverySeries.length = 0;
+        fixtureApp.home.homeData.get().latestSeries.length = 0;
       });
       for (const [tab, id] of [["filme", "fp-results"], ["serien", "series-results"]]) {
         await page.locator(`${mobile ? ".mobile-tabs" : ".tabs"} .tab-btn[data-tab="${tab}"]:visible`).first()[mobile ? "tap" : "click"]();

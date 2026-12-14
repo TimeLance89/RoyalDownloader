@@ -1,18 +1,17 @@
 export function movieSubscriptionFor(items, slug, movie) {
   const tmdbId = String(movie?.tmdb_id || "").trim();
-  if (tmdbId) {
-    return items.find(
-      (entry) => String(entry.tmdb_id || "") === tmdbId,
-    ) || null;
-  }
-  return items.find(
-    (entry) => entry.source_slug === slug,
-  ) || null;
+  const identity = tmdbId && items.find(entry => String(entry.tmdb_id || "") === tmdbId);
+  return identity || items.find(entry => (
+    !tmdbId || !entry.tmdb_id
+  ) && (entry.source_slug || entry.key) === slug) || null;
 }
 
 export function movieSubscriptionStatus(entry) {
   if (entry.status === "watched_deleted") return "Gesehen · gelöscht";
   if (entry.cleanup_last_error) return entry.cleanup_last_error;
+  if (entry.queued_initial_download) return "Erstdownload im Downloadplan";
+  if (entry.status === "waiting_source") return "Wartet auf eine Quelle";
+  if (entry.status === "waiting_window") return "Quelle gefunden · wartet auf Downloadfreigabe";
   if (entry.status === "queued") return `Upgrade ${entry.upgrade_available_quality || ""} in Queue`.trim();
   if (entry.status === "failed") return entry.last_error || "Prüfung fehlgeschlagen";
   if (entry.status === "upgrade") return `${entry.upgrade_available_quality || "Besser"} verfügbar`;

@@ -14,6 +14,7 @@ MAX_HOSTERS = 64
 MAX_CANARIES = 8
 CANARY_TTL = 7 * 86400
 MAX_SAMPLES = 1024
+RUNTIME_OUTAGE_STATES = {"broken", "offline", "blocked"}
 
 
 def metrics(samples, now, days=1, buckets=None):
@@ -36,6 +37,16 @@ def health(samples):
     recent = rows[-20:]
     failed = [row for row in recent if row["code"] not in {"resolve_success", "removed", "recognition_only"}]
     independent = {row["identity"] for row in failed}
+    # A sustained recovery on independent titles supersedes an older outage.
+    recovered = set()
+    for row in reversed(recent):
+        if row["code"] in {"removed", "recognition_only"}:
+            continue
+        if row["code"] != "resolve_success":
+            break
+        recovered.add(row["identity"])
+        if len(recovered) >= 3:
+            return "healthy"
     blocked = {row["identity"] for row in failed if row["code"] in {"blocked", "rate_limit"}}
     if len(blocked) >= 3:
         return "blocked"
@@ -54,6 +65,10 @@ def health(samples):
     return "unknown"
 
 
+def runtime_health(samples, now):
+    return health(row for row in samples if 0 <= now - row["timestamp"] < 86400)
+
+
 def source_health(name, entry, now):
     """Active evidence cannot claim capabilities that its HTTP path never tested."""
     runtime = [row for row in entry.get("samples", []) if 0 <= now - row["timestamp"] < 86400]
@@ -65,7 +80,7 @@ def source_health(name, entry, now):
     partial = len(complete) < len(probes)
     # Actual failures of independent production resolves remain authoritative.
     real_state = health(runtime)
-    if real_state in {"broken", "offline", "blocked", "needs_attention"}:
+    if real_state in RUNTIME_OUTAGE_STATES or real_state == "needs_attention":
         return real_state
     state = health(sorted([*runtime, *complete], key=lambda row: row["timestamp"]))
     return "degraded" if state == "unknown" and partial else state
@@ -177,8 +192,19 @@ class HosterMonitor:
                     self.owner._notify(key, "repair_rolled_back", "hoster")
             if state != entry.get("diagnosis") and state in {"broken", "offline", "blocked", "healthy"}:
                 self.owner._notify(key, state, "hoster")
+            runtime_state = runtime_health(samples, now)
+            if runtime_state in RUNTIME_OUTAGE_STATES and not entry.get("watchdog", {}).get("incident"):
+                if not entry.get("next_check_at") or entry["next_check_at"] > now + 330:
+                    self.schedule(key, 300)
+                    self.owner.wake.set()
+            self.owner.watchdog.result(
+                key, kind="hoster",
+                confirmed_failure=runtime_state in RUNTIME_OUTAGE_STATES
+                and not entry.get("watchdog", {}).get("incident"),
+                recovered=ok and runtime_state == "healthy",
+            )
 
-    def seed(self, name, url, provider="", proven=False, media_signature=""):
+    def seed(self, name, url, provider="", proven=False, media_signature="", *, batch=None, intensity=None):
         if not valid_source_link(url) or len(url) > 8192:
             return
         key, now = hoster_key(name, url), self.clock()
@@ -213,6 +239,11 @@ class HosterMonitor:
             rows.append({"url": url, "identity": identity, "seen_at": now, "proven": proven or prior.get("proven", False), "provider": provider, "media_signature": media_signature or prior.get("media_signature", "")})
             rows.sort(key=lambda row: (row["proven"], row["seen_at"]))
             self.canaries[key] = rows[-MAX_CANARIES:]
+            if batch is not None and f"hoster:{key}" not in self.owner.active:
+                schedule = self.store.entry(key, ("requested_intensity", "last_check_at"))
+                if not schedule.get("requested_intensity") and (schedule.get("last_check_at") or 0) < batch:
+                    self.store.update(key, requested_intensity=intensity, next_check_at=now)
+                    self.owner.wake.set()
 
     def candidates(self, key):
         with self.lock:
@@ -223,14 +254,24 @@ class HosterMonitor:
     def check(self, key, intensity="standard", generation=None):
         previous = self.store.entry(key)
         canaries = self.candidates(key)
+        # Keep proven references first on ties, rotate through the entire pool.
+        last_test = {row["identity"]: row["timestamp"] for row in previous.get("probe_evidence", [])}
+        canaries.sort(key=lambda row: last_test.get(row["identity"], 0))
         result = self.probe.run(key, intensity, self.repairs.profile(key), canaries)
-        if self.owner.stopped or generation is not None and generation != self.owner.generation:
-            return
-        evidence = [{**row, "timestamp": self.clock(), "code": "resolve_success" if row["ok"] else row["code"]} for row in result["details"]]
-        accumulated = [row for row in previous.get("probe_evidence", []) if self.clock() - row["timestamp"] < 86400] + evidence
-        accumulated = accumulated[-30:]
-        state = source_health(key, {**previous, "probe_evidence": accumulated}, self.clock())
-        self.store.update(key, diagnosis=state, health_evidence_version=2, steps=result["steps"], last_check_at=self.clock(), requested_intensity=None, probe_evidence=accumulated)
+        with self.owner.lock:
+            if self.owner.stopped or generation is not None and generation != self.owner.generation:
+                return
+            # A production resolve may have completed while the HTTP check ran.
+            previous = self.store.entry(key)
+            now = self.clock()
+            evidence = [{**row, "timestamp": now, "code": "resolve_success" if row["ok"] else row["code"]}
+                        for row in result["details"]]
+            accumulated = [row for row in previous.get("probe_evidence", []) if now - row["timestamp"] < 86400]
+            accumulated = (accumulated + evidence)[-30:]
+            state = source_health(key, {**previous, "probe_evidence": accumulated}, now)
+            self.store.update(key, diagnosis=state, health_evidence_version=2, steps=result["steps"],
+                              last_check_at=now, last_intensity=intensity, requested_intensity=None,
+                              probe_evidence=accumulated)
         self.store.record(key, {"event": "sentinel_probe", "diagnosis": state, "tested": len(evidence), "successful": sum(row["ok"] for row in result["details"])})
         for row in result["details"]:
             if row["ok"]:
@@ -264,6 +305,8 @@ class HosterMonitor:
             "removed", "recognition_only", "browser_fallback_required", "runtime_validation_required", "budget_exhausted"
         } and (row.get("ok") or row.get("probe_complete", False))]
         self.owner.watchdog.result(key, kind="hoster",
+                                   confirmed_failure=runtime_health(previous.get("samples", []), self.clock())
+                                   in RUNTIME_OUTAGE_STATES and not previous.get("watchdog", {}).get("incident"),
                                    failed=bool(meaningful) and not any(row.get("ok") for row in meaningful),
                                    recovered=state == "healthy" and sum(bool(row.get("ok")) for row in meaningful) >= 3)
         diagnosis = self.store.entry(key, ("diagnosis",)).get("diagnosis", "unknown")
@@ -308,7 +351,9 @@ class HosterMonitor:
                          "metrics_24h": metrics(samples, self.clock(), buckets=entry.get("runtime_buckets")), "metrics_7d": metrics(samples, self.clock(), 7, entry.get("runtime_buckets")),
                          **{field: entry.get(field, [] if field in {"steps", "history", "repairs"} else None) for field in ("last_check_at", "next_check_at", "last_success_at", "last_failure_at", "last_error", "steps", "history", "repairs", "active_repair")}})
             rows[-1]["steps"] = steps
-            rows[-1].update(revision=entry.get("revision", 0),
+            rows[-1].update(reference_count=len(self.candidates(key)), last_intensity=entry.get("last_intensity"),
+                            retry_count=entry.get("watchdog", {}).get("failures", 0),
+                            revision=entry.get("revision", 0),
                             history_count=len(entry.get("history", [])) if details else entry["history_count"],
                             repairs_count=len(entry.get("repairs", [])) if details else entry["repairs_count"])
         return rows

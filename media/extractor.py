@@ -20,10 +20,11 @@ import random
 import re
 import shutil
 import string
+import sys
 import threading
 import time
 from typing import Callable, List, Optional, Tuple
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse, urlunsplit
 
 from core.owned_process import stop_async
 from core.egress import get_manager
@@ -233,9 +234,9 @@ def _extract_regex(html: str) -> Optional[Tuple[str, str]]:
         try:
             data = json.loads(m.group(1))
             for key in ("hls", "m3u8"):
-                if key in data and not _is_test_url(data[key]):
+                if isinstance(data.get(key), str) and data[key] and not _is_test_url(data[key]):
                     return data[key], "hls"
-            if "mp4" in data and not _is_test_url(data["mp4"]):
+            if isinstance(data.get("mp4"), str) and data["mp4"] and not _is_test_url(data["mp4"]):
                 return data["mp4"], "mp4"
         except json.JSONDecodeError:
             pass
@@ -327,7 +328,7 @@ VOE_NOT_FOUND = "404"   # 404, Film tot – User informieren
 VOE_UNKNOWN = "unknown" # Timeout, 5xx, etc.
 
 
-def pre_check_voe(url: str, session=None, timeout: float = 8.0) -> str:
+def pre_check_voe(url: str, session=None, timeout: float = 8.0, *, referer: str = "https://filmpalast.to/") -> str:
     """
     Schneller HTTP-Probe um zu prüfen ob eine VOE.SX-URL noch lebt.
     Kein Browser nötig.
@@ -339,7 +340,7 @@ def pre_check_voe(url: str, session=None, timeout: float = 8.0) -> str:
             session = _make_session()
         resp = session.get(
             url,
-            headers={"Referer": "https://filmpalast.to/"},
+            headers={"Referer": referer},
             timeout=timeout,
             allow_redirects=True,
             **request_proxy_kwargs(url),
@@ -347,8 +348,6 @@ def pre_check_voe(url: str, session=None, timeout: float = 8.0) -> str:
         if resp.status_code == 404:
             return VOE_NOT_FOUND
         if resp.status_code == 200:
-            if len(resp.text) > 10_000 and "404" in resp.text and "not found" in resp.text.lower():
-                return VOE_NOT_FOUND
             return VOE_OK
         return VOE_UNKNOWN
     except Exception as exc:
@@ -526,6 +525,37 @@ class VOEBrowserPool:
         nodriver_patch.ensure_cdp_utf8()
         import nodriver as uc
         nodriver_patch.apply()  # nodriver-Listener-Busy-Loop-Fix (siehe Modul)
+        remote = os.environ.get("ROYAL_VOE_BROWSER_CDP_URL", "").strip()
+        if remote:
+            endpoint = urlparse(remote)
+            if (
+                endpoint.scheme != "http"
+                or endpoint.netloc != "royal-voe-browser:9222"
+                or endpoint.path not in ("", "/")
+                or endpoint.query
+                or endpoint.fragment
+            ):
+                raise ValueError("Ungültige Adresse für den isolierten VOE-Browser")
+
+            class IsolatedBrowser(uc.Browser):
+                async def attach(self, target=None):
+                    advertised = urlparse(self.websocket_url)
+                    if advertised.scheme != "ws" or not advertised.path.startswith("/devtools/browser/"):
+                        raise RuntimeError("Ungültige DevTools-Adresse vom VOE-Browser")
+                    self.websocket_url = urlunsplit(
+                        ("ws", endpoint.netloc, advertised.path, "", "")
+                    )
+                    return await super().attach(target)
+
+            config = uc.Config(
+                host=endpoint.hostname,
+                port=endpoint.port,
+                browser_executable_path=sys.executable,
+            )
+            self._browser = IsolatedBrowser(config)
+            await self._browser.start()
+            return self._browser
+
         executable = _chrome_executable()
         if executable:
             self._log(f"Starte Chrome: {executable}")
@@ -745,7 +775,7 @@ class VOEBrowserPool:
             _remember_stream(event.response.url, "response")
 
         self._log(f"Lade VOE: {target_url[:70]}")
-        connection = self._browser.connection
+        connection = getattr(self._browser, "connection", None) or self._browser
         before = await asyncio.wait_for(connection.send(cdp_target.get_targets()), timeout=3)
         existing = {target.target_id for target in before}
         tab = await self._browser.get("about:blank", new_tab=True)
@@ -809,6 +839,31 @@ class VOEBrowserPool:
 # ---------------------------------------------------------------------------
 # DoodStream-Familie (dood.to, vide0.net und Mirrors – gleicher Handshake)
 # ---------------------------------------------------------------------------
+def _declared_video_source(html: str, page_url: str) -> Optional[Tuple[str, str]]:
+    """Read sources explicitly declared by a standard HTML video player."""
+    from bs4 import BeautifulSoup
+
+    kinds = {"application/vnd.apple.mpegurl": "hls", "application/x-mpegurl": "hls",
+             "application/dash+xml": "dash", "video/mp4": "mp4"}
+    extensions = {".m3u8": "hls", ".mpd": "dash", ".mp4": "mp4"}
+    for node in BeautifulSoup(html, "lxml").select("video[src], video source[src]"):
+        source = node["src"].strip()
+        if not source:
+            continue
+        url = urljoin(page_url, source)
+        path = urlparse(url).path.lower()
+        mime = node.get("type", "").split(";", 1)[0].strip().lower()
+        kind = kinds.get(mime) or extensions.get(os.path.splitext(path)[1])
+        if not kind or _is_test_url(url):
+            continue
+        try:
+            ensure_public_http_url(url)
+        except UnsafeNetworkTarget:
+            continue
+        return with_media_titles((url, kind), html)
+    return None
+
+
 def extract_doodstream_url(
     embed_url: str,
     session=None,
@@ -834,6 +889,8 @@ def extract_doodstream_url(
 
     m = re.search(r"\$\.get\('(/pass_md5/[^']+)'", html)
     if not m:
+        if direct := _declared_video_source(html, embed_url):
+            return direct
         if re.search(r"<title>\s*File not found\s*\|\s*DoodStream\s*</title>", html, re.IGNORECASE):
             _log("DoodStream: Datei beim Hoster nicht gefunden.")
         else:
@@ -1050,6 +1107,8 @@ def extract_firestream_url(
         blob_node = soup.find(id="token-blob")
         blob = blob_node.get_text(strip=True) if blob_node else ""
         if not blob:
+            if declared := _declared_video_source(html, player_url):
+                return declared
             _log("FireStream: token-blob fehlt.")
             return None
         try:
@@ -1129,7 +1188,7 @@ def extract_stream_url(
             logger.error("Fetch fehlgeschlagen: %s", exc)
         return None
 
-    result = _extract_regex(html)
+    result = _declared_video_source(html, alias_url or url) or _extract_regex(html)
     if result is None and repair_profile:
         from media.hoster_profiles import extract_profile
         result = extract_profile(html, alias_url or url, repair_profile)

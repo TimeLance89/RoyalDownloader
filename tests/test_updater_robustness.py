@@ -264,3 +264,45 @@ def test_restart_identity_is_bound_to_process_not_replaced_files(monkeypatch, tm
     monkeypatch.setattr(server, "APP_DIR", tmp_path)
     (tmp_path / ".app_commit_sha").write_text("f" * 40, encoding="utf-8")
     assert server._capabilities_payload()["current_sha"] == server.SERVER_COMMIT
+
+
+@pytest.mark.parametrize("guard_child", [True, False])
+def test_restart_under_guard_skips_entrypoint_smoke_check(monkeypatch, tmp_path, guard_child):
+    bootstrap = tmp_path / "container_entrypoint.py"
+    bootstrap.write_text("", encoding="utf-8")
+    monkeypatch.setenv("APP_BOOTSTRAP_PATH", str(bootstrap))
+    monkeypatch.setenv("APP_BASE_PYTHON", "/usr/local/bin/python")
+    if guard_child:
+        monkeypatch.setenv("ROYAL_GUARD_CHILD", "1")
+    else:
+        monkeypatch.delenv("ROYAL_GUARD_CHILD", raising=False)
+    calls = []
+
+    class Exec(Exception):
+        pass
+
+    def fake_execv(path, args):
+        calls.append((path, args))
+        raise Exec()
+
+    class ImmediateThread:
+        def __init__(self, target, **_kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(updater_service.os, "execv", fake_execv)
+    monkeypatch.setattr(updater_service.os, "chdir", lambda *_args: None)
+    monkeypatch.setattr(updater_service.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(server, "_pause_downloads_for_update_restart", lambda: 0)
+    monkeypatch.setattr(server, "log", lambda *_args: None)
+    monkeypatch.setattr(updater_service.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(updater_service, "log", lambda *_args: None)
+    server._restart_after_update()
+    expected = (
+        ["/usr/local/bin/python", "-m", "updates.docker_bootstrap"]
+        if guard_child
+        else ["/usr/local/bin/python", str(bootstrap)]
+    )
+    assert calls[0] == ("/usr/local/bin/python", expected)

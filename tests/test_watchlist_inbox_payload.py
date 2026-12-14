@@ -4,7 +4,8 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import api.api_library_router as api_library_router
@@ -12,6 +13,54 @@ import server  # noqa: F401
 from application_services import persistence
 from application_services import automation
 from features.watchlist_policy import classify_subscription_episode_states
+
+
+def test_series_subscriptions_and_recent_receipts_are_scoped_to_the_session(monkeypatch):
+    entries = [
+        {"base_slug": "legacy", "downloaded_episode_notifications": [{"read": False}]},
+        {"base_slug": "mine", "requested_by_user_id": "member", "downloaded_episode_notifications": [{"read": False}]},
+        {"base_slug": "other", "requested_by_user_id": "another", "checking": True},
+    ]
+    hydration_lock = threading.Lock()
+    hydration_lock.acquire()
+    monkeypatch.setattr(api_library_router, "state", SimpleNamespace(
+        watchlist=entries, watchlist_lock=threading.RLock(), watchlist_hydration_lock=hydration_lock,
+        jellyfin_cfg={},
+    ))
+    monkeypatch.setattr(api_library_router, "watchlist_lookup", lambda slug: next(
+        (entry for entry in entries if entry["base_slug"] == slug), None,
+    ))
+    monkeypatch.setattr(api_library_router, "watchlist_payload", lambda: {
+        "watchlist": deepcopy(entries), "health": {"checking_count": 1},
+    })
+    monkeypatch.setattr(api_library_router, "_require_persistent_snapshot", lambda *_: None)
+    monkeypatch.setattr(api_library_router, "broadcast", lambda *_: None)
+    monkeypatch.setattr("application_services.auth.http_user", lambda request: {
+        "id": request.headers.get("x-test-profile"),
+    })
+    app = FastAPI()
+    for path, endpoint in [
+        ("/list", api_library_router.api_watchlist_get),
+        ("/read", api_library_router.api_watchlist_downloads_read),
+        ("/open", api_library_router.api_watchlist_open),
+        ("/remove", api_library_router.api_watchlist_remove),
+    ]:
+        app.add_api_route(path, endpoint, methods=["GET" if path == "/list" else "POST"])
+
+    with TestClient(app) as client:
+        assert client.get("/list").status_code == 401
+        member = {"x-test-profile": "member"}
+        payload = client.get("/list", headers=member).json()
+        assert payload["watchlist"] == [entries[1]]
+        assert payload["health"]["checking_count"] == 0
+        assert client.get("/list", headers={"x-test-profile": "admin-legacy"}).json()["watchlist"] == [entries[0]]
+        assert client.post("/read", headers=member, json={"base_slug": "legacy"}).status_code == 404
+        assert client.post("/open", headers=member, json={"base_slug": "other"}).status_code == 404
+        assert client.post("/remove", headers=member, json={"base_slugs": ["mine", "other"]}).status_code == 404
+        response = client.post("/read", headers=member, json={"base_slug": "mine"})
+        assert response.json()["watchlist"] == [entries[1]]
+        assert entries[1]["downloaded_episode_notifications"][0]["read"]
+        assert not entries[0]["downloaded_episode_notifications"][0]["read"]
 
 
 @pytest.fixture

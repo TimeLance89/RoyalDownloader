@@ -178,7 +178,7 @@ def household(monkeypatch, tmp_path):
     flags = {"disabled": False, "playback": True, "visible": True}
     data = {A: {"PlaybackPositionTicks": 45 * 60 * 10_000_000}, B: {"PlaybackPositionTicks": 20 * 60 * 10_000_000}}
     calls, saved, closed = [], [], []
-    def read(_url, _key, path, params):
+    def read(_url, _key, path, params, **_):
         calls.append((path, dict(params)))
         if path.startswith("/Users/"):
             return {"Id": path.rsplit("/", 1)[-1], "Policy": {"IsDisabled": flags["disabled"], "EnableMediaPlayback": flags["playback"]}}
@@ -245,6 +245,117 @@ def test_members_progress_and_actions_are_profile_scoped(household):
     assert e.clients['a'].get(rail).json()['items'] == []
     assert len(e.clients['b'].get(rail).json()['items']) == 1
     assert e.clients['b'].post(f"{rail}/{ITEM}/action", json={"profile_id": B, "generation": 7, "action": "undo", "undo_token": hidden.json()['undo_token']}).status_code == 409
+
+
+def test_continue_watching_groups_latest_series_activity_and_ignores_finished(household, monkeypatch):
+    e = household
+    ticks_per_second = 10_000_000
+
+    def episode(item, series, number, day, seconds, *, played=False):
+        return {
+            "Id": f"{item:032x}", "Type": "Episode", "Name": f"Episode {number}",
+            "SeriesName": "Same title", "SeriesId": f"{series:032x}",
+            "ParentIndexNumber": 1, "IndexNumber": number, "RunTimeTicks": 24 * 60 * ticks_per_second,
+            "UserData": {"PlaybackPositionTicks": seconds * ticks_per_second, "Played": played,
+                         "LastPlayedDate": f"2026-12-{day:02d}T18:00:00Z"},
+        }
+
+    latest = episode(21, 100, 8, 9, 250)
+    stale = episode(22, 100, 2, 5, 720)
+    near_end = episode(23, 101, 4, 8, 1270)
+    older = episode(24, 101, 2, 7, 300)
+    watched = episode(25, 102, 3, 10, 500, played=True)
+    different_series = episode(26, 103, 1, 4, 200)
+    before_completion = episode(27, 104, 3, 2, 300)
+    completion = episode(28, 104, 4, 3, 0, played=True)
+    after_completion = episode(29, 104, 5, 6, 300)
+    film = episode(30, 0, 0, 11, 1300) | {"Type": "Movie", "Name": "A film"}
+    local_items = [stale, older, watched, near_end, latest, before_completion, different_series, film]
+    local_history = [completion]
+
+    def read(base_url, key, path, params, **kwargs):
+        if path == "/UserItems/Resume":
+            return {"Items": local_items}
+        if path == "/Items" and params.get("Filters") == "IsPlayed":
+            assert params["SortBy"] == "DatePlayed"
+            assert kwargs["timeout"] < 5
+            return {"Items": local_history if params["UserId"] == A else []}
+        if path == "/Items" and params["Ids"] == latest["Id"]:
+            return {"Items": [latest]}
+        return e.read(base_url, key, path, params, **kwargs)
+
+    monkeypatch.setattr("api.api_movie_playback_router._jellyfin_json", read)
+    rail = f"{BASE}/continue-watching"
+
+    def ids(owner="a"):
+        response = e.clients[owner].get(rail)
+        assert response.status_code == 200
+        return [item["id"] for item in response.json()["items"]]
+
+    assert ids() == [film["Id"], latest["Id"], different_series["Id"]]
+    assert ids("b") == [film["Id"], latest["Id"], different_series["Id"], before_completion["Id"]]
+    local_items.append(after_completion)
+    assert ids() == [film["Id"], latest["Id"], after_completion["Id"], different_series["Id"]]
+    response = e.clients["a"].post(f"{rail}/{latest['Id']}/action", json={
+        "profile_id": A, "generation": 7, "action": "hide",
+    })
+    assert response.status_code == 200
+    assert ids() == [film["Id"], after_completion["Id"], different_series["Id"]]
+
+
+def test_continue_watching_offers_next_episode_after_finished_series_activity(household, monkeypatch):
+    e = household
+    ticks_per_second = 10_000_000
+
+    def episode(item, series, number, day, seconds, *, played=False, name="Sailor"):
+        return {
+            "Id": f"{item:032x}", "Type": "Episode", "Name": f"Episode {number}",
+            "SeriesName": name, "SeriesId": f"{series:032x}",
+            "ParentIndexNumber": 1, "IndexNumber": number, "RunTimeTicks": 24 * 60 * ticks_per_second,
+            "UserData": {"PlaybackPositionTicks": seconds * ticks_per_second, "Played": played,
+                         "LastPlayedDate": f"2026-12-{day:02d}T18:00:00Z" if day else None},
+        }
+
+    stale = episode(41, 200, 2, 3, 600)
+    finished = episode(42, 200, 7, 9, 0, played=True)
+    following = episode(43, 200, 8, 0, 0)
+    credits = episode(44, 201, 4, 8, 1300, name="Credits")
+    after_credits = episode(45, 201, 5, 0, 0, name="Credits")
+    only_history = episode(46, 202, 1, 7, 0, played=True, name="History")
+    history_next = episode(47, 202, 2, 0, 0, name="History")
+    stale_next_up = episode(48, 201, 3, 0, 0, name="Credits")
+    lookups = []
+
+    def read(base_url, key, path, params, **kwargs):
+        if path == "/UserItems/Resume":
+            return {"Items": [stale, credits]}
+        if path == "/Items" and params.get("Filters") == "IsPlayed":
+            return {"Items": [finished, only_history]}
+        if path == "/Shows/NextUp":
+            assert params["EnableResumable"] == "false" and kwargs["timeout"] < 5
+            return {"Items": [following, stale_next_up, history_next]}
+        if path.startswith("/Shows/") and path.endswith("/Episodes"):
+            lookups.append((path, params["StartItemId"]))
+            return {"Items": [credits, after_credits]}
+        if path == "/Items" and params.get("Ids") == following["Id"]:
+            return {"Items": [following]}
+        return e.read(base_url, key, path, params, **kwargs)
+
+    monkeypatch.setattr("api.api_movie_playback_router._jellyfin_json", read)
+    rail = f"{BASE}/continue-watching"
+    response = e.clients["a"].get(rail)
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == [following["Id"], after_credits["Id"], history_next["Id"]]
+    assert all(item["next_up"] and item["position_ticks"] == 0 for item in items)
+    assert lookups == [(f"/Shows/{201:032x}/Episodes", credits["Id"])]
+
+    hidden = e.clients["a"].post(f"{rail}/{following['Id']}/action", json={
+        "profile_id": A, "generation": 7, "action": "hide",
+    })
+    assert hidden.status_code == 200
+    assert [item["id"] for item in e.clients["a"].get(rail).json()["items"]] == [
+        after_credits["Id"], history_next["Id"]]
 
 
 @pytest.mark.parametrize('role', ['admin', 'member'])
@@ -335,8 +446,8 @@ def test_concurrent_users_do_not_mix_progress(household):
 
 def test_profile_changed_during_network_read_discards_old_result(household, monkeypatch):
     e = household
-    def delayed(*args):
-        result = e.read(*args)
+    def delayed(*args, **kwargs):
+        result = e.read(*args, **kwargs)
         if args[2] == '/UserItems/Resume': e.users['a']['jellyfin_user_id'] = B
         return result
     monkeypatch.setattr('api.api_movie_playback_router._jellyfin_json', delayed)

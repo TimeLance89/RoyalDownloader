@@ -1,10 +1,39 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from types import SimpleNamespace
 
 import core.proxy_security as proxy_security
 import core.security_runtime as security_runtime
 import core.setup_bootstrap as setup_bootstrap
+from core.auth import verify_password
+from core.users import UserStore
+
+
+def test_legacy_admin_keeps_login_without_persisting_plaintext(tmp_path):
+    users_file = tmp_path / "users.json"
+    password = "legacy-test-password"
+    store = UserStore(users_file, {
+        "configured": True, "username": "Administrator", "source": "env", "env_password": password,
+    })
+    assert verify_password(password, store.find("Administrator")["password_hash"])
+    assert password not in users_file.read_text(encoding="utf-8")
+
+
+def test_https_enforcement_preserves_default_and_trusts_configured_proxy(monkeypatch):
+    monkeypatch.delenv("ROYAL_REQUIRE_HTTPS", raising=False)
+    monkeypatch.delenv("ROYAL_TRUSTED_PROXIES", raising=False)
+    direct = _connection("192.168.1.20", x_forwarded_proto="https")
+    assert proxy_security.https_transport_allowed(direct)
+
+    monkeypatch.setenv("ROYAL_REQUIRE_HTTPS", "true")
+    assert not proxy_security.https_transport_allowed(direct)
+    assert proxy_security.https_transport_allowed(_connection("127.0.0.1", host="localhost:8765"))
+    monkeypatch.setenv("ROYAL_TRUSTED_PROXIES", "192.168.1.5")
+    assert proxy_security.https_transport_allowed(_connection("192.168.1.5", x_forwarded_proto="https"))
+
+
 def _connection(peer: str, host: str = "royal-nas:8765", **headers):
     normalized = {"host": host}
     normalized.update({key.replace("_", "-"): value for key, value in headers.items()})
@@ -103,7 +132,11 @@ def test_setup_bootstrap_is_private_one_time_and_not_returned(monkeypatch, tmp_p
     token_file = tmp_path / "setup_bootstrap.json"
     assert token.startswith("RD-")
     assert token not in repr(setup_bootstrap.bootstrap_status())
-    assert token_file.stat().st_mode & 0o777 == 0o600
+    if os.name == "nt":
+        acl = subprocess.run(["icacls", str(token_file)], check=True, capture_output=True, text=True)
+        assert "(I)" not in acl.stdout
+    else:
+        assert token_file.stat().st_mode & 0o777 == 0o600
 
     request = _connection("192.168.1.42")
     try:

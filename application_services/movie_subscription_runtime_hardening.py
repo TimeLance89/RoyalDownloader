@@ -32,6 +32,7 @@ _movie_loop_lock = threading.RLock()
 _movie_loop_started = False
 
 _INTERNAL_SUBSCRIPTION_FIELDS = {
+    "pending_initial_download",
     "quality_probe_cache",
     "upgrade_probe_baseline_profile",
     "upgrade_available_profile",
@@ -160,7 +161,7 @@ def _ensure_movie_loop() -> None:
         if _movie_loop_started:
             return
         threading.Thread(
-            target=movie_subscription_auto_check_loop,
+            target=backend_value("movie_subscription_auto_check_loop"),
             name="movie-subscription-check",
             daemon=True,
         ).start()
