@@ -80,7 +80,7 @@ def test_german_queue_accepts_valid_media_with_untagged_audio(monkeypatch, tmp_p
     server.state.queue_job_by_slug[slug] = stored["job_id"]
     server.state.picked.add(slug)
     pending = []
-    monkeypatch.setattr(server.state, "dl_queue", SimpleNamespace(add_front=pending.append))
+    monkeypatch.setattr(server.state, "dl_queue", SimpleNamespace(add=pending.append, add_front=pending.append))
     monkeypatch.setattr(storage_autopilot_runtime, "place_download", lambda job, path, **_: path)
     monkeypatch.setattr(downloader, "MIN_MEDIA_BYTES", 1)
     monkeypatch.setattr(downloader.subprocess, "run", lambda cmd, **_: CompletedProcess(
@@ -140,8 +140,8 @@ def test_two_preparations_can_progress_without_global_head_of_line_blocking():
     assert not slots.locked()
 
 
-@pytest.mark.parametrize("alternate_works", [True, False])
-def test_serienstream_episode_page_is_only_loaded_after_alternatives(monkeypatch, tmp_path, alternate_works):
+@pytest.mark.parametrize("serienstream_works", [True, False])
+def test_healthy_serienstream_is_tried_first(monkeypatch, tmp_path, serienstream_works):
     slug = "serienstream:exact-show-s02e04"
     primary = episode_movie("serienstream", slug)
     fallback = episode_movie("filmpalast", "fallback")
@@ -149,22 +149,73 @@ def test_serienstream_episode_page_is_only_loaded_after_alternatives(monkeypatch
     calls = []
     monkeypatch.setattr(server, "provider_priority", lambda kind: ["serienstream", "filmpalast"] if kind == "series" else [])
     monkeypatch.setattr(server, "_episode_fallback_aliases", lambda *_: ())
-    monkeypatch.setattr(server, "find_episode_fallbacks", lambda *args, **kwargs: [fallback])
+    monkeypatch.setattr(server, "find_episode_fallbacks", lambda *args, **kwargs: calls.append(("search",)) or [fallback])
     monkeypatch.setattr(server, "load_movie_for_slug", lambda value: calls.append(("load", value)) or primary)
 
     def extract(candidate, *_args, **_kwargs):
         calls.append(("extract", candidate.provider))
-        return SimpleNamespace(stream_info=("stream", "hls") if candidate is primary or alternate_works else None, gated=False)
+        works = candidate is fallback or serienstream_works
+        return SimpleNamespace(stream_info=("stream", "hls") if works else None, gated=False)
 
     monkeypatch.setattr(server, "_extract_from_movie", extract)
     monkeypatch.setattr(server, "_enqueue_hoster_attempt", lambda **kwargs: calls.append(("enqueue", kwargs["movie"].provider)) or True)
     assert server.run_download_queue([(episode_movie("serienstream", slug, hosters=False), slug)],
                                      tmp_path, start_queue=False) == {slug}
-    if alternate_works:
-        assert calls == [("extract", "filmpalast"), ("enqueue", "filmpalast")]
+    if serienstream_works:
+        # Andere Anbieter werden gar nicht erst durchsucht.
+        assert calls == [("load", slug), ("extract", "serienstream"), ("enqueue", "serienstream")]
     else:
-        assert calls == [("extract", "filmpalast"), ("load", slug),
-                         ("extract", "serienstream"), ("enqueue", "serienstream")]
+        assert calls == [("load", slug), ("extract", "serienstream"), ("search",),
+                         ("extract", "filmpalast"), ("enqueue", "filmpalast")]
+
+
+def test_gate_during_episode_switches_to_next_provider_without_waiting(monkeypatch, tmp_path):
+    slug = "serienstream:exact-show-s02e04"
+    primary = episode_movie("serienstream", slug)
+    fallback = episode_movie("filmpalast", "fallback")
+    server.state.picked.add(slug)
+    server.state.counted_queue_slugs.add(slug)
+    calls = []
+    monkeypatch.setattr(server, "provider_priority", lambda kind: ["serienstream", "filmpalast"] if kind == "series" else [])
+    monkeypatch.setattr(server, "_episode_fallback_aliases", lambda *_: ())
+    monkeypatch.setattr(server, "find_episode_fallbacks", lambda *args, **kwargs: [fallback])
+    monkeypatch.setattr(server, "load_movie_for_slug", lambda value: primary)
+
+    def extract(candidate, *_args, **_kwargs):
+        calls.append(candidate.provider)
+        if candidate is primary:
+            server.state.provider_health.mark_blocked("serienstream", "captcha_gate")
+            return SimpleNamespace(stream_info=None, gated=True)
+        return SimpleNamespace(stream_info=("stream", "hls"), gated=False)
+
+    monkeypatch.setattr(server, "_extract_from_movie", extract)
+    enqueued = []
+    monkeypatch.setattr(server, "_enqueue_hoster_attempt", lambda **kwargs: enqueued.append(kwargs["movie"].provider) or True)
+    assert server.run_download_queue([(episode_movie("serienstream", slug, hosters=False), slug)],
+                                     tmp_path, start_queue=False) == {slug}
+    assert calls == ["serienstream", "filmpalast"]
+    assert enqueued == ["filmpalast"]
+    assert slug not in server.state.provider_waiting_jobs
+
+
+def test_blocked_serienstream_is_skipped_until_probe(monkeypatch, tmp_path):
+    slug = "serienstream:exact-show-s02e04"
+    fallback = episode_movie("filmpalast", "fallback")
+    server.state.picked.add(slug)
+    server.state.provider_health.mark_blocked("serienstream", "captcha_gate")
+    loads = []
+    monkeypatch.setattr(server, "provider_priority", lambda kind: ["filmpalast"] if kind == "series" else [])
+    monkeypatch.setattr(server, "_episode_fallback_aliases", lambda *_: ())
+    monkeypatch.setattr(server, "find_episode_fallbacks", lambda *args, **kwargs: [fallback])
+    monkeypatch.setattr(server, "load_movie_for_slug", lambda value: loads.append(value))
+    monkeypatch.setattr(server, "_extract_from_movie", lambda candidate, *_a, **_k: SimpleNamespace(
+        stream_info=("stream", "hls") if candidate is fallback else None, gated=False))
+    enqueued = []
+    monkeypatch.setattr(server, "_enqueue_hoster_attempt", lambda **kwargs: enqueued.append(kwargs["movie"].provider) or True)
+    assert server.run_download_queue([(episode_movie("serienstream", slug, hosters=False), slug)],
+                                     tmp_path, start_queue=False) == {slug}
+    assert loads == []
+    assert enqueued == ["filmpalast"]
 
 
 def test_queue_add_twenty_episodes_does_not_load_pages(monkeypatch):
@@ -1356,3 +1407,22 @@ def test_gate_retries_alternatives_before_the_serienstream_probe(monkeypatch, tm
     now[0] = 1090
     assert server._retry_one_waiting_fallback()
     assert attempts[0]["fallback_only"] is True
+
+
+def test_episodes_are_prepared_in_season_episode_order(monkeypatch):
+    slugs = ["serienstream:show-s01e03", "huhu:42:film", "serienstream:show-s01e01", "serienstream:show-s02e01",
+             "serienstream:show-s01e02"]
+    for slug in slugs:
+        server.state.picked.add(slug)
+        server.state.fp_movies[slug] = episode_movie("serienstream", slug, title=slug)
+    monkeypatch.setattr(server, "queue_content_key", lambda slug, _movie=None: slug)
+    monkeypatch.setattr(server, "cached_movie_source_fallbacks", lambda _slug: None)
+    monkeypatch.setattr(server, "_record_download_taste", lambda *_a, **_k: None)
+    prepared = []
+    monkeypatch.setattr(server.state, "dl_queue", SimpleNamespace(
+        active_count=lambda: 0, pending_count=lambda: 0, active_jobs=list,
+        add=lambda job: prepared.append(job.jobs[0][1]), start=lambda: None,
+    ))
+    assert server._enqueue_automatic_downloads(slugs) == set(slugs)
+    assert prepared == ["serienstream:show-s01e01", "serienstream:show-s01e02", "serienstream:show-s01e03",
+                        "serienstream:show-s02e01", "huhu:42:film"]

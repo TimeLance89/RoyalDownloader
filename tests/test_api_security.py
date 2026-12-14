@@ -2,6 +2,7 @@ import asyncio
 import threading
 
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -11,12 +12,49 @@ from api.api_security import (
     install_authentication_middleware,
     is_mobile_legacy_path,
     is_public_path,
+    requires_administrator,
 )
+
+
+def test_admin_policy_preserves_member_catalog_profile_and_subscription_routes():
+    for api in ("/api", "/api/v1"):
+        assert requires_administrator(f"{api}/config", "POST")
+        assert requires_administrator(f"{api}/browse-dir", "GET")
+        assert requires_administrator(f"{api}/providers/serienstream/verification", "GET")
+        assert not requires_administrator(f"{api}/movies", "GET")
+        assert not requires_administrator(f"{api}/movie-subscriptions", "POST")
+        assert not requires_administrator(f"{api}/ui/config", "POST")
 
 
 class _AllowAllLimiter:
     def allow(self, _key):
         return True
+
+
+def test_admin_and_member_requests_follow_their_roles(monkeypatch):
+    monkeypatch.delenv("ROYAL_ALLOWED_HOSTS", raising=False)
+    app = FastAPI()
+    install_authentication_middleware(app, SecurityDependencies(
+        setup_required=lambda: False,
+        request_is_authenticated=lambda *_args, **_kwargs: True,
+        authenticated_mobile_token=lambda *_args, **_kwargs: "",
+        bearer_token=lambda _headers: "",
+        session_token=lambda _cookies: "",
+        client_key=lambda _request: "test-client",
+        request_is_secure=lambda _request: False,
+        public_translate_limiter=_AllowAllLimiter(),
+        http_user=lambda request: {"role": request.headers["x-test-role"]},
+    ))
+
+    def success():
+        return {"ok": True}
+
+    app.add_api_route("/api/config", success, methods=["POST"])
+    app.add_api_route("/api/movie-subscriptions", success, methods=["POST"])
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.post("/api/config", headers={"x-test-role": "admin"}).status_code == 200
+        assert client.post("/api/config", headers={"x-test-role": "member"}).status_code == 403
+        assert client.post("/api/movie-subscriptions", headers={"x-test-role": "member"}).status_code == 200
 
 
 def test_public_api_policy_is_method_aware():

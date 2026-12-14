@@ -13,6 +13,7 @@ import ipaddress
 import threading
 import time
 from application_services.series_detail_work import SeriesDetailWork, SeriesDetailsBusy
+from application_services.watchlist_profiles import owns_watchlist_entry, series_details_for_viewer, watchlist_for_viewer, watchlist_viewer
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -38,6 +39,7 @@ from features.movie_subscription_policy import (
     select_upgrade_quality,
 )
 from core.network_guard import is_public_http_url
+from features.movie_probes import MovieProbeIncomplete
 from providers.models import (
     FilmpalastMovie,
     FilmpalastSeries,
@@ -413,6 +415,7 @@ def movie_subscriptions_payload() -> dict:
             entry["target_quality"] = normalize_movie_quality(entry.get("target_quality"))
             entry["target_quality_label"] = MOVIE_QUALITY_LABELS[entry["target_quality"]]
             entry["queued"] = bool(entry.get("pending_slug") in state.picked)
+            entry["queued_initial_download"] = entry["queued"] and bool(entry.get("pending_initial_download"))
             if entry.get("watched_deleted"):
                 entry["status"] = "watched_deleted"
             elif entry["queued"]:
@@ -421,6 +424,8 @@ def movie_subscriptions_payload() -> dict:
                 entry["status"] = "failed"
             elif entry.get("upgrade_available_rank"):
                 entry["status"] = "upgrade"
+            elif entry.get("acquisition_status"):
+                entry["status"] = entry["acquisition_status"]
             else:
                 entry["status"] = "current"
             items.append(entry)
@@ -487,7 +492,7 @@ def _prepare_movie_subscription_upgrade(
 
 
 def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
-    """Prüft Gesehen-Regeln und reiht ausschließlich echte Upgrades ein."""
+    """Prüft Film-Abos auf Erstdownloads, Upgrades und Gesehen-Regeln."""
     if not state.movie_subscription_check_lock.acquire(blocking=False):
         return 0
     try:
@@ -547,7 +552,7 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
                 with state.movie_subscriptions_lock:
                     entry["cleanup_last_error"] = ""
 
-            if entry.get("watched_deleted") or not entry.get("upgrade_enabled", True):
+            if entry.get("watched_deleted"):
                 continue
             if jf_item and int(jf_item.get("quality_rank") or 0) <= 0:
                 with state.movie_subscriptions_lock:
@@ -557,6 +562,11 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
                 jf_item or entry.get("existing_path") or entry.get("last_upgraded")
                 or int(entry.get("current_quality_rank") or 0) > 0
             )
+            with state.movie_subscriptions_lock:
+                if has_existing_movie:
+                    entry.pop("acquisition_status", None)
+            if has_existing_movie and not entry.get("upgrade_enabled", True):
+                continue
             action = "Qualitäts-Upgrade" if has_existing_movie else "Erstdownload"
             allowed, reason = automatic_movie_upgrade_decision(
                 state, initial_download=not has_existing_movie,
@@ -571,6 +581,16 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
             try:
                 sources = _movie_subscription_sources(entry)
                 primary, fallbacks, rank, label = _prepare_movie_subscription_upgrade(entry, sources)
+                if not primary and not has_existing_movie and normalize_movie_quality(entry.get("target_quality")) == MOVIE_QUALITY_DEFAULT:
+                    playable = [source for source in sources if any(hoster.url for hoster in source.hosters)]
+                    if playable:
+                        primary, *fallbacks = playable
+            except (LookupError, MovieProbeIncomplete) as exc:
+                with state.movie_subscriptions_lock:
+                    entry["last_error"] = str(exc)[:240] if has_existing_movie else ""
+                    if not has_existing_movie:
+                        entry["acquisition_status"] = "waiting_source"
+                continue
             except Exception as exc:
                 with state.movie_subscriptions_lock:
                     entry["last_error"] = str(exc)[:240]
@@ -580,12 +600,17 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
                 entry["upgrade_available_quality"] = label
                 if not primary:
                     entry["last_error"] = ""
+                    if not has_existing_movie:
+                        entry["acquisition_status"] = "waiting_source"
                     continue
                 if not state.automation.get("auto_download") or not is_within_download_window():
                     entry["last_error"] = ""
+                    if not has_existing_movie:
+                        entry["acquisition_status"] = "waiting_window"
                     continue
                 slug = str(entry.get("source_slug") or entry.get("key") or "")
                 entry["pending_slug"] = slug
+                entry["pending_initial_download"] = not has_existing_movie
                 entry["last_error"] = ""
             state.fp_movies[slug] = primary
             with state.queue_lifecycle_lock, state.queue_claim_lock:
@@ -595,6 +620,7 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
             if not _persist_new_queue_claims({slug}):
                 with state.movie_subscriptions_lock:
                     entry["pending_slug"] = ""
+                    entry.pop("pending_initial_download", None)
                     entry["last_error"] = "Queue-Zustand konnte nicht gespeichert werden"
                 continue
             accepted = _enqueue_automatic_downloads(
@@ -607,6 +633,7 @@ def check_movie_subscriptions(entries: list[dict] | None = None) -> int:
                     state.picked.discard(slug)
                 with state.movie_subscriptions_lock:
                     entry["pending_slug"] = ""
+                    entry.pop("pending_initial_download", None)
                     entry["last_error"] = f"{action} konnte nicht eingereiht werden"
             else:
                 log(
@@ -633,12 +660,62 @@ class MovieSubscriptionBody(BaseModel):
     upgrade_enabled: bool = True
 
 
+def _movie_subscription_viewer(request: Request | None) -> dict:
+    if request is None:
+        return {"role": "admin"}
+    from application_services.auth import http_user
+
+    user = http_user(request)
+    if not user:
+        raise HTTPException(403, "Profilsitzung erforderlich.")
+    return user
+
+
+def _can_manage_movie_subscription(entry: dict, user: dict) -> bool:
+    return user.get("role") == "admin" or bool(
+        user.get("id") and entry.get("requested_by_user_id") == user["id"]
+    )
+
+
+def movie_subscriptions_for_viewer(payload: dict, user: dict) -> dict:
+    return {
+        **payload,
+        "movie_subscriptions": [
+            entry for entry in payload.get("movie_subscriptions", [])
+            if not entry.get("requested_by_user_id") or _can_manage_movie_subscription(entry, user)
+        ],
+    }
+
+
+def subscription_socket_event(socket, payload: dict) -> dict | None:
+    from application_services.auth import current_user
+
+    viewer = current_user(socket.headers, socket.cookies, touch=False)
+    if not viewer:
+        return None
+    if payload.get("type") == "movie_subscriptions_update":
+        return movie_subscriptions_for_viewer(payload, viewer)
+    return watchlist_for_viewer(payload, str(viewer.get("id") or ""))
+
+
+def _movie_subscription_response(user: dict) -> dict:
+    return movie_subscriptions_for_viewer(movie_subscriptions_payload(), user)
+
+
+def _broadcast_movie_subscription_response(user: dict) -> dict:
+    payload = movie_subscriptions_payload()
+    broadcast({"type": "movie_subscriptions_update", **payload})
+    return movie_subscriptions_for_viewer(payload, user)
+
+
 @router.post("/api/v1/movie-subscriptions")
 @router.post("/api/movie-subscriptions")
 async def api_movie_subscription_save(body: MovieSubscriptionBody, request: Request = None):
     if state.jellyfin_cfg.get("provider") == "plex" and body.cleanup_mode != "keep":
         raise HTTPException(400, "Automatische Löschregeln sind für Plex gesperrt.")
-    taste_profile, requested_by_user_id = await run_in_threadpool(_personal_taste_store, request)
+    viewer = await run_in_threadpool(_movie_subscription_viewer, request)
+    taste_profile, _ = await run_in_threadpool(_personal_taste_store, request)
+    requested_by_user_id = str(viewer.get("id") or "")
     if body.target_quality not in MOVIE_QUALITY_LABELS:
         raise HTTPException(400, "Unbekannte Zielqualität.")
     if body.cleanup_mode not in MOVIE_CLEANUP_LABELS:
@@ -648,8 +725,11 @@ async def api_movie_subscription_save(body: MovieSubscriptionBody, request: Requ
         with state.movie_subscriptions_lock:
             candidate = deepcopy(state.movie_subscriptions)
             entry = next((item for item in candidate if item.get("key") == key), None)
+            if entry is not None and not _can_manage_movie_subscription(entry, viewer):
+                raise HTTPException(409, "Für diesen Film besteht bereits ein Abo im Haushalt.")
             if entry is None:
                 entry = {
+                    "requested_by_user_id": requested_by_user_id,
                     "key": key, "source_slug": body.source_slug,
                     "title": body.title.strip(), "year": body.year.strip(),
                     "tmdb_id": body.tmdb_id, "cover_url": body.cover_url,
@@ -658,8 +738,6 @@ async def api_movie_subscription_save(body: MovieSubscriptionBody, request: Requ
                     "pending_slug": "", "watched_deleted": False,
                 }
                 candidate.append(entry)
-            if requested_by_user_id:
-                entry["requested_by_user_id"] = requested_by_user_id
             entry.update({
                 "source_slug": body.source_slug,
                 "target_quality": normalize_movie_quality(body.target_quality),
@@ -686,18 +764,17 @@ async def api_movie_subscription_save(body: MovieSubscriptionBody, request: Requ
         threading.Thread(
             target=check_movie_subscriptions, args=([entry],), daemon=True,
         ).start()
-        return movie_subscriptions_payload()
+        return _broadcast_movie_subscription_response(viewer)
 
-    payload = await run_in_threadpool(_work)
-    broadcast({"type": "movie_subscriptions_update", **payload})
-    return payload
+    return await run_in_threadpool(_work)
 
 
 @router.get("/api/v1/movie-subscriptions")
 @router.get("/api/movie-subscriptions")
-async def api_movie_subscriptions_get():
+async def api_movie_subscriptions_get(request: Request = None):
+    viewer = await run_in_threadpool(_movie_subscription_viewer, request)
     def _execute():
-        return movie_subscriptions_payload()
+        return _movie_subscription_response(viewer)
 
     return await run_in_threadpool(_execute)
 
@@ -708,26 +785,33 @@ class MovieSubscriptionKeysBody(BaseModel):
 
 @router.post("/api/v1/movie-subscriptions/check")
 @router.post("/api/movie-subscriptions/check")
-async def api_movie_subscriptions_check(body: MovieSubscriptionKeysBody):
+async def api_movie_subscriptions_check(body: MovieSubscriptionKeysBody, request: Request = None):
+    viewer = await run_in_threadpool(_movie_subscription_viewer, request)
     def _execute():
         with state.movie_subscriptions_lock:
-            entries = (
-                list(state.movie_subscriptions)
-                if not body.keys
-                else [entry for entry in state.movie_subscriptions if entry.get("key") in body.keys]
-            )
-        checked = check_movie_subscriptions(entries)
-        return {"checked": checked, **movie_subscriptions_payload()}
+            entries = [
+                entry for entry in state.movie_subscriptions
+                if (not body.keys or entry.get("key") in body.keys)
+                and _can_manage_movie_subscription(entry, viewer)
+            ]
+        checked = check_movie_subscriptions(entries) if entries else 0
+        return {"checked": checked, **_movie_subscription_response(viewer)}
 
     return await run_in_threadpool(_execute)
 
 
 @router.post("/api/v1/movie-subscriptions/remove")
 @router.post("/api/movie-subscriptions/remove")
-async def api_movie_subscriptions_remove(body: MovieSubscriptionKeysBody):
+async def api_movie_subscriptions_remove(body: MovieSubscriptionKeysBody, request: Request = None):
+    viewer = await run_in_threadpool(_movie_subscription_viewer, request)
     def _work():
         keys = set(body.keys or [])
         with state.movie_subscriptions_lock:
+            if any(
+                entry.get("key") in keys and not _can_manage_movie_subscription(entry, viewer)
+                for entry in state.movie_subscriptions
+            ):
+                raise HTTPException(403, "Dieses Film-Abo wird von einem anderen Profil verwaltet.")
             pending = {
                 str(entry.get("pending_slug") or "")
                 for entry in state.movie_subscriptions
@@ -741,11 +825,9 @@ async def api_movie_subscriptions_remove(body: MovieSubscriptionKeysBody):
             state.movie_subscriptions = candidate
         if pending:
             _cancel_queue_slugs(pending, "Film-Abo entfernt")
-        return movie_subscriptions_payload()
+        return _broadcast_movie_subscription_response(viewer)
 
-    payload = await run_in_threadpool(_work)
-    broadcast({"type": "movie_subscriptions_update", **payload})
-    return payload
+    return await run_in_threadpool(_work)
 
 
 # ── Bibliothek (Watchlist) ───────────────────────────────────────────────────
@@ -767,7 +849,7 @@ class WatchlistAddBody(BaseModel):
 async def api_watchlist_add(body: WatchlistAddBody, request: Request = None):
     if state.jellyfin_cfg.get("provider") == "plex" and body.cleanup_mode not in {None, "keep"}:
         raise HTTPException(400, "Automatische Löschregeln sind für Plex gesperrt.")
-    taste_profile, requested_by_user_id = await run_in_threadpool(_personal_taste_store, request)
+    user_id = await run_in_threadpool(watchlist_viewer, request)
     if body.download_mode not in WATCH_MODE_LABELS:
         raise HTTPException(400, "Unbekannte Abo-Regel.")
     if body.cleanup_mode is not None and body.cleanup_mode not in CLEANUP_MODE_LABELS:
@@ -780,10 +862,15 @@ async def api_watchlist_add(body: WatchlistAddBody, request: Request = None):
         )
 
     def _work():
+        profiles = getattr(state, "taste_profiles", None)
+        taste_profile = (profiles.for_user(user_id) if profiles else state.taste_profile) if user_id else None
         entry = None
         with state.watchlist_lock:
             previous_watchlist = deepcopy(state.watchlist)
-            if watchlist_lookup(body.base_slug) is None:
+            existing = watchlist_lookup(body.base_slug)
+            if existing is not None and not owns_watchlist_entry(existing, user_id):
+                raise HTTPException(409, "Für diese Serie besteht bereits ein Abo im Haushalt.")
+            if existing is None:
                 direct_incoming_titles = {
                     _norm_title(value)
                     for value in (body.title, *(body.aliases or []))
@@ -822,6 +909,8 @@ async def api_watchlist_add(body: WatchlistAddBody, request: Request = None):
                         )
                         break
                 if duplicate is not None:
+                    if not owns_watchlist_entry(duplicate, user_id):
+                        raise HTTPException(409, "Für diese Serie besteht bereits ein Abo im Haushalt.")
                     if duplicate_can_migrate:
                         duplicate["tmdb_id"] = body.tmdb_id
                         duplicate["aliases"] = list(dict.fromkeys(filter(None, (
@@ -856,7 +945,7 @@ async def api_watchlist_add(body: WatchlistAddBody, request: Request = None):
                         409, f"Serie ist bereits als «{duplicate.get('title', body.title)}» abonniert.",
                     )
                 entry = body.model_dump()
-                entry["requested_by_user_id"] = requested_by_user_id
+                entry["requested_by_user_id"] = user_id or ""
                 localized_title = str((incoming_tmdb or {}).get("title") or body.title).strip()
                 original_title = str((incoming_tmdb or {}).get("original_title") or "").strip()
                 entry["title"] = localized_title
@@ -930,7 +1019,7 @@ async def api_watchlist_add(body: WatchlistAddBody, request: Request = None):
                     log(f"Erstprüfung von «{body.title}» fehlgeschlagen: {exc}", "warn")
 
             threading.Thread(target=_initial_watchlist_check, daemon=True).start()
-        return watchlist_payload()
+        return watchlist_for_viewer(watchlist_payload(), user_id)
 
     return await run_in_threadpool(_work)
 
@@ -943,10 +1032,11 @@ class WatchlistModeBody(BaseModel):
 
 @router.post("/api/v1/watchlist/mode")
 @router.post("/api/watchlist/mode")
-async def api_watchlist_mode(body: WatchlistModeBody):
+async def api_watchlist_mode(body: WatchlistModeBody, request: Request = None):
     if state.jellyfin_cfg.get("provider") == "plex" and body.cleanup_mode not in {None, "keep"}:
         raise HTTPException(400, "Automatische Löschregeln sind für Plex gesperrt.")
     def _execute():
+        user_id = watchlist_viewer(request)
         if body.download_mode not in WATCH_MODE_LABELS:
             raise HTTPException(400, "Unbekannte Abo-Regel.")
         if body.cleanup_mode is not None and body.cleanup_mode not in CLEANUP_MODE_LABELS:
@@ -955,7 +1045,7 @@ async def api_watchlist_mode(body: WatchlistModeBody):
             with state.watchlist_lock:
                 previous_watchlist = deepcopy(state.watchlist)
                 entry = watchlist_lookup(body.base_slug)
-                if entry is None:
+                if entry is None or not owns_watchlist_entry(entry, user_id):
                     raise HTTPException(404, "Nicht in der Bibliothek.")
                 previous_mode = normalize_watch_mode(entry.get("download_mode"))
                 mode_changed = previous_mode != body.download_mode
@@ -1004,7 +1094,7 @@ async def api_watchlist_mode(body: WatchlistModeBody):
                 log(f"Abo-Regel für «{entry['title']}» konnte nicht geprüft werden: {exc}", "warn")
 
         threading.Thread(target=_mode_watchlist_check, daemon=True).start()
-        return watchlist_payload()
+        return watchlist_for_viewer(watchlist_payload(), user_id)
 
     return await run_in_threadpool(_execute)
 
@@ -1020,18 +1110,26 @@ class WatchlistDownloadsReadBody(BaseModel):
 
 @router.post("/api/v1/watchlist/remove")
 @router.post("/api/watchlist/remove")
-async def api_watchlist_remove(body: WatchlistRemoveBody):
+async def api_watchlist_remove(body: WatchlistRemoveBody, request: Request = None):
     def _work():
+        user_id = watchlist_viewer(request)
         pending_slugs: set[str] = set()
         with state.watchlist_lock:
-            for base_slug in body.base_slugs:
+            removable = {
+                entry["base_slug"] for entry in state.watchlist
+                if entry["base_slug"] in body.base_slugs and owns_watchlist_entry(entry, user_id)
+            }
+            if any(entry["base_slug"] in body.base_slugs and entry["base_slug"] not in removable
+                   for entry in state.watchlist):
+                raise HTTPException(404, "Nicht in der Bibliothek.")
+            for base_slug in removable:
                 pending_slugs.update(state.watchlist_new_slugs.get(base_slug, set()))
             candidate = [
-                w for w in state.watchlist if w["base_slug"] not in body.base_slugs
+                w for w in state.watchlist if w["base_slug"] not in removable
             ]
             _require_persistent_snapshot("watchlist", candidate)
             state.watchlist = candidate
-            for base_slug in body.base_slugs:
+            for base_slug in removable:
                 state.watchlist_new_slugs.pop(base_slug, None)
                 state.series_cache.pop(base_slug, None)
         with state.queue_lifecycle_lock:
@@ -1048,18 +1146,19 @@ async def api_watchlist_remove(body: WatchlistRemoveBody):
         for slug in pending_slugs:
             _telegram_terminal_without_job(slug, False, "Abo entfernt", Path(""))
             _seerr_terminal_without_job(slug, False, "Abo entfernt", Path(""))
-        return build_queue_payload(), watchlist_payload()
+        payload = watchlist_payload()
+        broadcast({"type": "queue_update", "queue": build_queue_payload()})
+        broadcast({"type": "watchlist_update", **payload})
+        return watchlist_for_viewer(payload, user_id)
 
-    queue, payload = await run_in_threadpool(_work)
-    broadcast({"type": "queue_update", "queue": queue})
-    broadcast({"type": "watchlist_update", **payload})
-    return payload
+    return await run_in_threadpool(_work)
 
 
 @router.get("/api/v1/watchlist")
 @router.get("/api/watchlist")
-async def api_watchlist_get():
+async def api_watchlist_get(request: Request = None):
     def _execute():
+        user_id = watchlist_viewer(request)
         def _hydrate_background():
             lock = getattr(state, "watchlist_hydration_lock", None)
             if lock is not None and not lock.acquire(blocking=False):
@@ -1076,19 +1175,20 @@ async def api_watchlist_get():
             name="watchlist-metadata-hydration",
             daemon=True,
         ).start()
-        return watchlist_payload()
+        return watchlist_for_viewer(watchlist_payload(), user_id)
 
     return await run_in_threadpool(_execute)
 
 
 @router.post("/api/v1/watchlist/downloads/read")
 @router.post("/api/watchlist/downloads/read")
-async def api_watchlist_downloads_read(body: WatchlistDownloadsReadBody):
+async def api_watchlist_downloads_read(body: WatchlistDownloadsReadBody, request: Request = None):
     def _work():
+        user_id = watchlist_viewer(request)
         with state.watchlist_lock:
             previous_watchlist = deepcopy(state.watchlist)
             entry = watchlist_lookup(body.base_slug)
-            if entry is None:
+            if entry is None or not owns_watchlist_entry(entry, user_id):
                 raise HTTPException(404, "Nicht in der Bibliothek.")
             for notification in entry.get("downloaded_episode_notifications") or []:
                 if not isinstance(notification, dict):
@@ -1110,7 +1210,7 @@ async def api_watchlist_downloads_read(body: WatchlistDownloadsReadBody):
                 raise
         payload = watchlist_payload()
         broadcast({"type": "watchlist_update", **payload})
-        return payload
+        return watchlist_for_viewer(payload, user_id)
 
     return await run_in_threadpool(_work)
 
@@ -1843,14 +1943,16 @@ def check_watchlist_entries(entries: list[dict], refresh_jellyfin: bool = False)
 
 @router.post("/api/v1/watchlist/check")
 @router.post("/api/watchlist/check")
-async def api_watchlist_check(body: WatchlistCheckBody):
+async def api_watchlist_check(body: WatchlistCheckBody, request: Request = None):
     def _execute():
+        user_id = watchlist_viewer(request)
         def _work():
             with state.watchlist_lock:
-                entries = list(state.watchlist) if not body.base_slugs else [
-                    w for w in state.watchlist if w["base_slug"] in body.base_slugs
+                entries = [
+                    w for w in state.watchlist if (not body.base_slugs or w["base_slug"] in body.base_slugs)
+                    and owns_watchlist_entry(w, user_id)
                 ]
-            checked = check_watchlist_entries(entries, refresh_jellyfin=True)
+            checked = check_watchlist_entries(entries, refresh_jellyfin=True) if entries else 0
             return checked, len(entries)
 
         checked, total = _work()
@@ -1858,10 +1960,8 @@ async def api_watchlist_check(body: WatchlistCheckBody):
 
         _auto_download_new_episodes()
         payload = watchlist_payload()
-        payload["checked"] = checked
-        payload["total"] = total
         broadcast({"type": "watchlist_update", **payload})
-        return payload
+        return {**watchlist_for_viewer(payload, user_id), "checked": checked, "total": total}
 
     return await run_in_threadpool(_execute)
 
@@ -1872,11 +1972,12 @@ class WatchlistOpenBody(BaseModel):
 
 @router.post("/api/v1/watchlist/open")
 @router.post("/api/watchlist/open")
-async def api_watchlist_open(body: WatchlistOpenBody):
+async def api_watchlist_open(body: WatchlistOpenBody, request: Request = None):
     def _execute():
+        user_id = watchlist_viewer(request)
         with state.watchlist_lock:
             entry = watchlist_lookup(body.base_slug)
-            if not entry:
+            if not entry or not owns_watchlist_entry(entry, user_id):
                 raise HTTPException(404, "Nicht in der Bibliothek.")
             entry["check_generation"] = int(entry.get("check_generation", 0)) + 1
             entry["check_in_progress"] = True
@@ -2031,6 +2132,6 @@ async def api_watchlist_open(body: WatchlistOpenBody):
         preselect = sorted(new_slugs & known_now)
         payload["preselect_slugs"] = preselect
         broadcast({"type": "watchlist_update", **watchlist_payload()})
-        return payload
+        return series_details_for_viewer(payload, user_id)
 
     return await run_in_threadpool(_execute)

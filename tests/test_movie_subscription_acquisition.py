@@ -11,6 +11,18 @@ from features import smart_automation as policy
 from providers.models import FilmpalastMovie
 
 
+def test_movie_subscription_payload_is_scoped_to_the_active_profile():
+    personal = {"key": "mine", "requested_by_user_id": "member-1"}
+    other = {"key": "theirs", "requested_by_user_id": "member-2"}
+    legacy = {"key": "legacy"}
+    payload = {"movie_subscriptions": [personal, other, legacy]}
+
+    member = library.movie_subscriptions_for_viewer(payload, {"id": "member-1", "role": "member"})
+    assert member["movie_subscriptions"] == [personal, legacy]
+    admin = library.movie_subscriptions_for_viewer(payload, {"id": "admin-1", "role": "admin"})
+    assert admin["movie_subscriptions"] == [personal, other, legacy]
+
+
 @pytest.fixture
 def acquisition(monkeypatch):
     movie = FilmpalastMovie('Street Fighter', 'https://example.test/street-fighter')
@@ -107,3 +119,51 @@ def test_acquisitions_keep_automation_source_and_storage_guards(acquisition, mon
     assert not state.picked
     if restriction == 'disk':
         assert calls == []
+
+
+def test_missing_movie_is_rechecked_and_downloaded_once_with_upgrades_disabled(acquisition, monkeypatch):
+    state, calls, queued, _ = acquisition
+    entry = _entry()
+    entry["upgrade_enabled"] = False
+    state.movie_subscriptions = [entry]
+    resolve = library._movie_subscription_sources
+
+    def unavailable(item):
+        calls.append(item["key"])
+        raise LookupError("Noch keine Filmquelle")
+
+    monkeypatch.setattr(library, "_movie_subscription_sources", unavailable)
+    quality._ORIGINAL_CHECK_MOVIE_SUBSCRIPTIONS()
+    assert entry["acquisition_status"] == "waiting_source"
+    assert entry["last_error"] == ""
+    assert queued == []
+
+    monkeypatch.setattr(library, "_movie_subscription_sources", resolve)
+    quality._ORIGINAL_CHECK_MOVIE_SUBSCRIPTIONS()
+    quality._ORIGINAL_CHECK_MOVIE_SUBSCRIPTIONS()
+    assert calls == ["missing", "missing"]
+    assert queued == ["missing"]
+    assert entry["pending_initial_download"] is True
+
+
+def test_first_download_receipt_is_persisted_and_sent(acquisition, monkeypatch, tmp_path):
+    from application_services import download_queue
+
+    state, _, _, _ = acquisition
+    entry = _entry(pending_slug="missing", pending_initial_download=True)
+    state.movie_subscriptions = [entry]
+    events = []
+    persisted = []
+    monkeypatch.setattr(download_queue, "state", state)
+    monkeypatch.setattr(download_queue, "_persist_movie_subscriptions_background",
+                        lambda: persisted.append(entry.copy()))
+    monkeypatch.setattr(download_queue, "movie_subscriptions_payload",
+                        lambda: {"movie_subscriptions": [entry.copy()]})
+    monkeypatch.setattr(download_queue, "broadcast", events.append)
+
+    download_queue._movie_subscription_download_finished("missing", tmp_path / "movie.mp4", "1080p")
+
+    assert entry["first_downloaded_at"] > 0
+    assert entry["pending_slug"] == ""
+    assert persisted[0]["first_downloaded_at"] == entry["first_downloaded_at"]
+    assert events[0]["movie_subscriptions"][0]["first_downloaded_at"] == entry["first_downloaded_at"]

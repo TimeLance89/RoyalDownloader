@@ -67,6 +67,60 @@ def test_doodstream_retains_title_after_handshake(monkeypatch):
     assert not stream_audio_language_allowed(result, "de")
 
 
+@pytest.mark.parametrize(("resolver", "url"), [
+    (extractor.extract_stream_url, "https://voe.example/e/test"),
+    (extractor.extract_doodstream_url, "https://dood.example/e/test"),
+    (extractor.extract_firestream_url, "https://firestream.example/e/test"),
+])
+def test_hosters_use_explicit_html_video_sources(monkeypatch, resolver, url):
+    from core.network_guard import UnsafeNetworkTarget
+
+    def public_only(target):
+        if target.startswith("http://127.0.0.1/"):
+            raise UnsafeNetworkTarget("local address")
+
+    html = (
+        f"<title>{GERSUB}</title><video>"
+        '<source src="http://127.0.0.1/private.mp4" type="video/mp4">'
+        '<source src="../media/manifest" type="application/vnd.apple.mpegurl">'
+        "</video>"
+    )
+    monkeypatch.setattr(extractor, "_fetch_html", lambda *_args, **_kwargs: html)
+    monkeypatch.setattr(extractor, "ensure_public_http_url", public_only)
+    result = resolver(url, session=object())
+    assert result == (url.split("/e/")[0] + "/media/manifest", "hls")
+    assert not stream_audio_language_allowed(result, "de")
+
+
+def test_voe_precheck_uses_source_referer_and_only_explicit_http_404(monkeypatch):
+    headers = []
+    responses = iter([
+        SimpleNamespace(status_code=200, text="404 not found in help text" * 1000),
+        SimpleNamespace(status_code=404, text=""),
+    ])
+
+    def get(_url, **kwargs):
+        headers.append(kwargs["headers"])
+        return next(responses)
+
+    monkeypatch.setattr(extractor, "request_proxy_kwargs", lambda _url: {})
+    session = SimpleNamespace(get=get)
+    for expected in [extractor.VOE_OK, extractor.VOE_NOT_FOUND]:
+        assert extractor.pre_check_voe(
+            "https://voe.example/e/test", session=session, referer="https://catalog.example/episode",
+        ) == expected
+    assert headers == [{"Referer": "https://catalog.example/episode"}] * 2
+
+
+def test_voe_ignores_null_player_source_before_falling_back(monkeypatch):
+    monkeypatch.setattr(extractor, "_fetch_html", lambda *_args, **_kwargs: '<script>var sources = {"hls": null}</script>')
+    monkeypatch.setattr(extractor, "ensure_public_http_url", lambda _url: None)
+    pool = SimpleNamespace(extract=lambda *_args, **_kwargs: ("https://cdn.example/master.m3u8", "hls"))
+    assert extractor.extract_stream_url("https://voe.example/e/test", session=object(), pool=pool) == (
+        "https://cdn.example/master.m3u8", "hls",
+    )
+
+
 def test_browser_rendered_release_title_is_kept_before_tab_closes(monkeypatch):
     handlers = []
     closed = []

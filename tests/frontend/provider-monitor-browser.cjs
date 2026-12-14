@@ -25,6 +25,7 @@ const { fixture } = require("./performance-fixture.cjs");
       history: [{ timestamp: 1000, event: "probe", diagnosis: "healthy", changed: true }],
     };
     const hoster = {
+      reference_count: 0, last_intensity: "full", retry_count: 2,
       hoster: "voe", label: "VOE", diagnosis: "degraded", domains: ["voe.example"], providers: ["filmpalast"], running: false,
       contract: { resolver: "extract_stream_url", capabilities: ["embed", "resolver"], browser_fallback: true, probe_mode: "browser_capable" },
       metrics_24h: { attempts: 15, success_rate: .2, median_resolve_ms: 1250 }, metrics_7d: { attempts: 30, success_rate: .5 },
@@ -274,6 +275,9 @@ const { fixture } = require("./performance-fixture.cjs");
       const hosters = monitor.locator('[data-monitor="hosters"]');
       await hosters.waitFor({ state: "visible" });
       await hosters.locator('[data-panel="hoster-voe"] > summary').click();
+      assert.match(await monitor.locator('[data-monitor="counts"]').textContent(), /0 von 1 Videoanbietern/);
+      assert.match(await hosters.textContent(), /Wartet auf aktuelle Testlinks/);
+      assert.match(await hosters.textContent(), /Vollständig.*Testlinks: 0.*Fehlversuche: 2/);
       assert.match(await hosters.textContent(), /Median 1250 ms/);
       assert.match(await hosters.textContent(), /HTTP-Pfad nicht bestätigt/);
       assert.match(await hosters.textContent(), /Browser-Fallback nicht aktiv geprüft/);

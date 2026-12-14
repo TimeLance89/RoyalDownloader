@@ -74,6 +74,12 @@ def _restart_after_update(queue_already_paused: bool = False) -> None:
         base_python = os.environ.get("APP_BASE_PYTHON", "").strip()
         if bootstrap and base_python and Path(bootstrap).is_file():
             os.chdir(Path(bootstrap).parent)
+            if os.environ.get("ROYAL_GUARD_CHILD") == "1":
+                # Under the image supervisor the container start checks already
+                # ran (or were deliberately bypassed by start.sh). Re-running the
+                # entrypoint here would abort root-run NAS containers instantly
+                # and make the guard block every in-app update.
+                os.execv(base_python, [base_python, "-m", "updates.docker_bootstrap"])
             os.execv(base_python, [base_python, bootstrap])
         os.chdir(APP_DIR)
         start_script = APP_DIR / "start.sh"

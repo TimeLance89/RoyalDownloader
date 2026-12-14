@@ -57,7 +57,7 @@ def test_resume_actions_isolate_hide_and_restore_episode_progress(monkeypatch, t
     authenticate(backend)
     module = "api.api_movie_playback_router"
     monkeypatch.setattr(f"{module}.home_layout_file", lambda: tmp_path / "home_layout.json")
-    monkeypatch.setattr(f"{module}._jellyfin_json", lambda _url, _key, path, _: {"Id": profile, "Policy": {"IsDisabled": False}} if path.startswith("/Users/") else {"Items": [item]})
+    monkeypatch.setattr(f"{module}._jellyfin_json", lambda _url, _key, path, _, **_kw: {"Id": profile, "Policy": {"IsDisabled": False}} if path.startswith("/Users/") else {"Items": [item]})
 
     def save(_url, _key, owner, target, data):
         assert (owner, target) == (profile, episode)

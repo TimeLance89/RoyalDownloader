@@ -366,6 +366,21 @@ def _enqueue_automatic_downloads(
                 if key:
                     occupied_keys.add(key)
 
+            # Folgen einer Serie immer nach Staffel/Folge vorbereiten, egal in
+            # welcher Reihenfolge sie angeklickt wurden. Serien und Filme
+            # behalten untereinander die Reihenfolge der Anfrage.
+            first_position: dict[str, int] = {}
+            for position, (_movie, slug) in enumerate(jobs):
+                parsed = parse_episode_slug(slug)
+                first_position.setdefault(parsed[0] if parsed else slug, position)
+
+            def _job_order(item):
+                parsed = parse_episode_slug(item[1])
+                if not parsed:
+                    return (first_position[item[1]], 0, 0)
+                return (first_position[parsed[0]], parsed[1], parsed[2])
+
+            jobs.sort(key=_job_order)
             newly_counted = {slug for _movie, slug in jobs}
             rejected_claims = {
                 slug for slug in set(slugs)

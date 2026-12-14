@@ -314,6 +314,28 @@ def test_actual_release_evidence_respects_audio_lane(monkeypatch, required, audi
         assert result.audio_language == audio
 
 
+def test_voe_still_tries_html_when_browser_is_unavailable(monkeypatch):
+    _prepare(monkeypatch, lambda *_args, **_kwargs: (True, "ok"))
+    monkeypatch.setattr(source_resolution, "_shared_browser_pool", lambda _reason: None)
+    monkeypatch.setattr(source_resolution, "hoster_profile_safely", lambda *_args: {})
+    movie = _episode(HosterInfo("VOE", "https://voe.example/e/test", "de"))
+    calls = []
+
+    def precheck(_url, **options):
+        calls.append(("precheck", options["referer"]))
+        return "ok"
+
+    def extract(_url, **options):
+        calls.append(("extract", options["referer"]))
+        assert options["pool"] is None
+        return ("https://cdn.example/master.m3u8", "hls")
+
+    monkeypatch.setattr(source_resolution, "pre_check_voe", precheck)
+    monkeypatch.setattr(source_resolution, "extract_stream_url", extract)
+    assert source_resolution._extract_from_movie(movie, set()).stream_info
+    assert calls == [("precheck", movie.url), ("extract", movie.url)]
+
+
 @pytest.mark.parametrize("titles", [None, ["Sailor.Moon.GerSub.mp4"]])
 def test_old_or_contradictory_pre_resolved_german_cache_requires_fresh_extraction(monkeypatch, titles):
     from application_services import movie_subscription_stream_quality as quality

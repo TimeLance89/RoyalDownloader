@@ -41,11 +41,8 @@ export function createCatalogSeed({
   }
 
   function syncSeriesCatalogFromHome({ fresh = false } = {}) {
-    if (seriesState.browseMode && seriesState.browseMode !== "discover") return false;
-    const reservoir = Array.isArray(getHomeData().discoverySeries) ? getHomeData().discoverySeries : [];
-    // The Home discovery reservoir may contain up to 220 warmed titles. The
-    // series catalog must start with exactly one normal page, just like movies;
-    // further pages are appended only by the catalog infinite-scroll path.
+    if (seriesState.browseMode && seriesState.browseMode !== "new") return false;
+    const reservoir = Array.isArray(getHomeData().latestSeries) ? getHomeData().latestSeries : [];
     const incoming = reservoir.slice(0, CATALOG_SEED_PAGE_SIZE);
     if (
       !incoming.length || seriesState.waitingForNextPage || seriesState.partialPageCount
@@ -53,7 +50,7 @@ export function createCatalogSeed({
       || (fresh && seriesState.results.length && !seriesState.previewFromHome)
     ) return false;
     seriesState.results = incoming.slice();
-    seriesState.browseMode = "discover";
+    seriesState.browseMode = "new";
     seriesState.page = 1;
     seriesState.lastPageFull = true;
     seriesState.loadingBrowse = false;
