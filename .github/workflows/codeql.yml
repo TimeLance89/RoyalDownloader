@@ -28,12 +28,12 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@3306ba4df796b6b5059316f3af8bdea1e2138c9b
+        uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf
         with:
           languages: python
           queries: security-extended
 
       - name: Analyze
-        uses: github/codeql-action/analyze@3306ba4df796b6b5059316f3af8bdea1e2138c9b
+        uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf
         with:
           category: "/language:python"
